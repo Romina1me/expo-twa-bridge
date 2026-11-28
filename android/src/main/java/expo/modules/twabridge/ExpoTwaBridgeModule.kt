@@ -115,7 +115,8 @@ class ExpoTwaBridgeModule : Module() {
       if (splashScreenOptions != null && splashScreenConfig == null) {
         promise.reject(
           "ERR_TWA_INVALID_SPLASH_SCREEN",
-          "splashScreen.image must resolve to a non-empty image URI.",
+          "splashScreen must include an image or a hex backgroundColor such as " +
+            "\"#RRGGBB\" or \"#AARRGGBB\".",
           null
         )
         return@AsyncFunction
@@ -464,15 +465,19 @@ class ExpoTwaBridgeModule : Module() {
       return null
     }
 
-    val image = options.image?.trim()
-    if (image.isNullOrEmpty()) {
+    val image = options.image?.trim()?.takeIf { it.isNotEmpty() }
+
+    val backgroundColor = options.backgroundColor?.let { value ->
+      runCatching { Color.parseColor(value) }.getOrNull() ?: return null
+    }
+
+    if (image == null && backgroundColor == null) {
       return null
     }
 
-    val backgroundColor = options.backgroundColor?.let { value ->
-      runCatching { Color.parseColor(value) }.getOrNull()
-    } ?: DEFAULT_SPLASH_BACKGROUND_COLOR
-
-    return SplashScreenConfig(image = image, backgroundColor = backgroundColor)
+    return SplashScreenConfig(
+      image = image,
+      backgroundColor = backgroundColor ?: DEFAULT_SPLASH_BACKGROUND_COLOR
+    )
   }
 }

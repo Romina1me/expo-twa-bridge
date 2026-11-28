@@ -59,11 +59,17 @@ export type TwaSplashScreenOptions = {
    * Image shown while the Trusted Web Activity loads. Accepts a bundled asset
    * (`require('./assets/splash.png')`) or an image URI (for example the
    * `localUri` of an `expo-asset` image).
+   *
+   * Optional. When omitted, the splash screen is a solid `backgroundColor`,
+   * still drawn by Chrome through its normal splash-image API.
    */
-  image: string | number;
+  image?: string | number;
   /**
    * Background color behind the image, as a hex string (`#RRGGBB` or
    * `#AARRGGBB`). Defaults to white.
+   *
+   * When `image` is omitted this color fills the whole splash screen, so
+   * `splashScreen` must supply at least one of `image` or `backgroundColor`.
    */
   backgroundColor?: string;
 };

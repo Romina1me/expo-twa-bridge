@@ -101,7 +101,7 @@ It throws a `TwaLaunchError` with one of the following codes:
 | `ERR_TWA_INVALID_DISPLAY_MODE`          | `displayMode` is not `immersive` or `default`.                         |
 | `ERR_TWA_INVALID_FALLBACK_MODE`         | `fallback` is not `custom-tabs`, `webview`, or `none`.                 |
 | `ERR_TWA_INVALID_VERIFICATION_MODE`     | `verification` is not `strict` or `permissive`.                        |
-| `ERR_TWA_INVALID_SPLASH_SCREEN`         | `splashScreen.image` could not be resolved to an image URI.            |
+| `ERR_TWA_INVALID_SPLASH_SCREEN`         | `splashScreen` sets neither `image` nor `backgroundColor`, `image` cannot be resolved, or `backgroundColor` is not a hex color. |
 | `ERR_TWA_INVALID_ORIGIN`                | An additional origin is not an absolute HTTPS origin.                  |
 | `ERR_TWA_NO_BROWSER`                    | No browser supporting Trusted Web Activities is installed.             |
 | `ERR_TWA_BROWSER_UNAVAILABLE`           | The requested `browserPackage` is missing or has no Custom Tabs service. |
@@ -298,9 +298,12 @@ await ExpoTwaBridge.launch({
 - `image` accepts a bundled asset (`require('./assets/splash.png')`, resolved
   through React Native's asset resolver) or an image URI (`https`, `file`,
   `content`, `data:`, or an Android resource name).
+- `backgroundColor` is a hex string (`#RRGGBB` / `#AARRGGBB`, default white).
+- `image` is optional. Pass only `backgroundColor` for a plain color splash;
+  pass at least one of the two. Omitting both rejects with
+  `ERR_TWA_INVALID_SPLASH_SCREEN`.
 - The image is drawn at its natural size, **centered**, on top of
-  `backgroundColor` (hex `#RRGGBB` / `#AARRGGBB`, default white). It is not
-  stretched.
+  `backgroundColor`. It is not stretched.
 - The image is copied to the app's `files/twa_splash/` directory and handed to
   Chrome through the `FileProvider` declared by the package's config plugin, so
   it works in debug and release builds. Run `npx expo prebuild` after installing
@@ -309,6 +312,11 @@ await ExpoTwaBridge.launch({
   loaded), the launch proceeds without a splash screen. No error is thrown.
 - This is the AndroidX `TrustedWebActivityIntentBuilder.setSplashScreenParams`
   API. It does not bypass or replace Chrome's verification.
+
+Chrome only creates the splash view once it has received an image, so a
+`backgroundColor`-only splash is sent as a 1x1 bitmap of that color. That keeps
+it on Chrome's normal splash path instead of falling back to a bare window,
+which is what happens when the splash params are absent.
 
 ## PostMessage
 

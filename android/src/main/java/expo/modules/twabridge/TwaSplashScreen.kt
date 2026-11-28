@@ -1,6 +1,7 @@
 package expo.modules.twabridge
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -14,12 +15,13 @@ import androidx.browser.customtabs.CustomTabsSession
 import androidx.browser.customtabs.TrustedWebUtils
 import androidx.browser.trusted.splashscreens.SplashScreenParamKey
 import androidx.browser.trusted.splashscreens.SplashScreenVersion
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
 
 internal data class SplashScreenConfig(
-  val image: String,
+  val image: String?,
   val backgroundColor: Int
 )
 
@@ -28,6 +30,10 @@ internal data class SplashScreenConfig(
  * expected by [TrustedWebUtils.transferSplashImage], and builds the
  * [SplashScreenParamKey] bundle consumed by
  * `TrustedWebActivityIntentBuilder.setSplashScreenParams`.
+ *
+ * Chrome only creates the splash view when it receives an image, so a
+ * color-only splash is rendered as a 1x1 bitmap of [SplashScreenConfig.backgroundColor]
+ * over the background color the browser paints behind it.
  *
  * The provider itself is declared by the package's config plugin
  * (`<applicationId>.twa_splash`). When the image cannot be prepared, the
@@ -66,7 +72,7 @@ internal object TwaSplashScreen {
 
     Thread {
       val params = runCatching {
-        val bitmap = decodeBitmap(appContext, config.image)
+        val bitmap = decodeBitmap(appContext, config)
         if (bitmap == null) {
           Log.w(TAG, "Could not decode the splash screen image: ${config.image}")
           return@runCatching null
@@ -84,6 +90,8 @@ internal object TwaSplashScreen {
           bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
         }
         bitmap.recycle()
+
+        grantSplashImageReadPermission(appContext, file)
 
         val transferred = TrustedWebUtils.transferSplashImage(
           appContext,
@@ -107,6 +115,39 @@ internal object TwaSplashScreen {
     }.start()
   }
 
+  /**
+   * Grants this app read access to its own splash image before the transfer.
+   *
+   * Chrome 152+ verifies that the caller of `receiveFile()` holds a read grant
+   * on the URI it passes. An app that owns the provider never holds such a
+   * grant, so the transfer is rejected and the splash silently disappears
+   * (`Failed to transfer splash image`). Granting the URI to ourselves records
+   * the permission Chrome looks for.
+   *
+   * [Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION] is required: with a plain
+   * read grant Android skips writing the record when the target already owns
+   * the provider, so `checkUriPermission` would still report denied. Nothing
+   * is persisted, because `takePersistableUriPermission` is never called.
+   */
+  private fun grantSplashImageReadPermission(context: Context, file: File) {
+    runCatching {
+      val uri = FileProvider.getUriForFile(
+        context,
+        context.packageName + AUTHORITY_SUFFIX,
+        file
+      )
+      context.grantUriPermission(
+        context.packageName,
+        uri,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+          Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+      )
+    }.onFailure { error ->
+      // Older Chrome never performs this check; a failure here is not fatal.
+      Log.w(TAG, "Could not grant the splash image URI to this app.", error)
+    }
+  }
+
   private fun buildParams(config: SplashScreenConfig): Bundle =
     Bundle().apply {
       putString(SplashScreenParamKey.KEY_VERSION, SplashScreenVersion.V1)
@@ -116,7 +157,8 @@ internal object TwaSplashScreen {
       putInt(SplashScreenParamKey.KEY_SCALE_TYPE, ImageView.ScaleType.CENTER.ordinal)
     }
 
-  private fun decodeBitmap(context: Context, source: String): Bitmap? {
+  private fun decodeBitmap(context: Context, config: SplashScreenConfig): Bitmap? {
+    val source = config.image ?: return solidColorBitmap(config.backgroundColor)
     val uri = Uri.parse(source)
     return when {
       source.startsWith("data:", ignoreCase = true) -> decodeDataUri(source)
@@ -139,6 +181,16 @@ internal object TwaSplashScreen {
       else -> decodeResource(context, source)
     }
   }
+
+  /**
+   * Chrome builds the splash view around the transferred bitmap and fills the
+   * rest of the screen with [SplashScreenParamKey.KEY_BACKGROUND_COLOR]. A 1x1
+   * bitmap of the background color therefore renders as a plain color splash.
+   */
+  private fun solidColorBitmap(color: Int): Bitmap =
+    Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+      eraseColor(color)
+    }
 
   private fun decodeDataUri(source: String): Bitmap? {
     val comma = source.indexOf(',')
