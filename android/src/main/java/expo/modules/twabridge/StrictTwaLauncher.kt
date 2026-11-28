@@ -75,8 +75,28 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var launchValidationTimeouts: MutableMap<String, Runnable> = mutableMapOf()
   private var callback: Callback? = null
   private var launchSettled = false
+  private var openWithoutSession = false
 
   private val launchTimeoutRunnable = Runnable {
+    if (launchSettled) {
+      return@Runnable
+    }
+
+    // Verification already finished, so the optional splash screen is the only
+    // thing that can still be pending. Launch without it instead of reporting a
+    // verification failure for an otherwise verified launch.
+    if (verificationSatisfied) {
+      Log.w(
+        TAG,
+        "Splash screen preparation did not finish within " +
+          "${LAUNCH_TIMEOUT_MS / 1000} seconds; launching without it."
+      )
+      splashParams = null
+      splashResolved = true
+      maybeLaunch()
+      return@Runnable
+    }
+
     when (VerificationPolicy.onTimeout(verificationMode)) {
       is VerificationDecision.Reject -> failLaunch(
         "ERR_TWA_VERIFICATION_TIMEOUT",
@@ -90,7 +110,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       // not a verification failure, so the fallback policy can apply.
       VerificationDecision.ProceedUnverified -> {
         if (session != null) {
-          launchValidated()
+          verificationSatisfied = true
+          maybeLaunch()
         } else {
           failLaunch(
             "ERR_TWA_LAUNCH_FAILED",
@@ -102,6 +123,32 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       }
       else -> Unit
     }
+  }
+
+  private val splashTimeoutRunnable = Runnable {
+    if (launchSettled || splashResolved) {
+      return@Runnable
+    }
+    Log.w(
+      TAG,
+      "Splash screen preparation timed out after ${SPLASH_TIMEOUT_MS / 1000} seconds; " +
+        "launching without it."
+    )
+    splashParams = null
+    splashResolved = true
+    maybeLaunch()
+  }
+
+  private val connectTimeoutRunnable = Runnable {
+    if (launchSettled) {
+      return@Runnable
+    }
+    Log.w(
+      TAG,
+      "The browser did not connect within ${CUSTOM_TABS_CONNECT_TIMEOUT_MS / 1000} seconds; " +
+        "opening Custom Tabs without a browser session."
+    )
+    openCustomTabWithoutSession()
   }
 
   private val channelTimeoutRunnable = Runnable {
@@ -246,7 +293,14 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       callback
     )
 
+    // Custom Tabs can open without a browser session; only PostMessage needs
+    // one. A browser that refuses to create a session must therefore not stop
+    // the URL from opening.
+    openWithoutSession = true
+    handler.postDelayed(connectTimeoutRunnable, CUSTOM_TABS_CONNECT_TIMEOUT_MS)
+
     connect(providerPackage) { newSession ->
+      handler.removeCallbacks(connectTimeoutRunnable)
       submitPostMessageValidation(newSession)
       openCustomTab(newSession, uri)
     }
@@ -272,6 +326,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
     launchSettled = true
     handler.removeCallbacks(launchTimeoutRunnable)
+    handler.removeCallbacks(splashTimeoutRunnable)
+    handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(channelTimeoutRunnable)
     cancelAllLaunchValidationTimeouts()
     unbind()
@@ -294,6 +350,12 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     postMessageTargetOrigin: String?,
     callback: Callback
   ) {
+    handler.removeCallbacks(launchTimeoutRunnable)
+    handler.removeCallbacks(splashTimeoutRunnable)
+    handler.removeCallbacks(connectTimeoutRunnable)
+    handler.removeCallbacks(channelTimeoutRunnable)
+    cancelAllLaunchValidationTimeouts()
+
     this.providerPackage = providerPackage
     this.uri = uri
     this.verificationMode = verificationMode
@@ -309,8 +371,15 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     this.pendingLaunchOrigins = mutableSetOf()
     this.launchValidationAttempts = mutableMapOf()
     this.launchValidationTimeouts = mutableMapOf()
+    this.launchSettled = false
+    this.openWithoutSession = false
     this.navigationFinished = false
     this.channelRequested = false
+    this.channelReady = false
+    this.channelErrorEmitted = false
+    this.channelClosedEmitted = false
+    this.postMessageValidationComplete = false
+    this.postMessageValidated = false
   }
 
   /**
@@ -322,51 +391,37 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     val serviceConnection = object : CustomTabsServiceConnection() {
       override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
         if (launchSettled) {
+          unbind()
           return
         }
 
         try {
+          // warmup() is only a performance hint and browsers are allowed to
+          // reject it, so a false result must not abort the launch.
           if (!client.warmup(0)) {
-            failLaunch(
-              "ERR_TWA_LAUNCH_FAILED",
-              "The browser rejected the Custom Tabs warmup request.",
-              null,
-              fallbackEligible = true
-            )
-            return
+            Log.i(TAG, "The browser rejected the Custom Tabs warmup request; continuing.")
           }
-
-          val newSession = client.newSession(sessionCallback)
-          if (newSession == null) {
-            failLaunch(
-              "ERR_TWA_LAUNCH_FAILED",
-              "The browser could not create a Custom Tabs session.",
-              null,
-              fallbackEligible = true
-            )
-            return
-          }
-          session = newSession
-
-          onSession(newSession)
+          createSession(client, attempt = 1, onSession)
         } catch (error: Exception) {
-          failLaunch(
-            "ERR_TWA_LAUNCH_FAILED",
+          failConnect(
             error.message ?: "The Trusted Web Activity could not be prepared.",
-            error,
-            fallbackEligible = true
+            error
           )
         }
       }
 
       override fun onServiceDisconnected(name: ComponentName) {
         if (!launchSettled) {
-          failLaunch(
-            "ERR_TWA_NO_BROWSER",
-            "The browser disconnected before the launch completed.",
-            null,
-            fallbackEligible = true
-          )
+          if (openWithoutSession) {
+            openCustomTabWithoutSession()
+          } else {
+            failLaunch(
+              "ERR_TWA_NO_BROWSER",
+              "The browser disconnected before the launch completed.",
+              null,
+              fallbackEligible = true
+            )
+          }
           return
         }
 
@@ -381,23 +436,118 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     val bound = try {
       CustomTabsClient.bindCustomTabsService(activity, providerPackage, serviceConnection)
     } catch (error: Exception) {
-      failLaunch(
-        "ERR_TWA_LAUNCH_FAILED",
+      failConnect(
         error.message ?: "Could not bind to the browser's Custom Tabs service.",
-        error,
-        fallbackEligible = true
+        error
       )
       return
     }
 
     if (!bound) {
-      failLaunch(
-        "ERR_TWA_NO_BROWSER",
-        "Could not connect to the browser's Custom Tabs service.",
-        null,
-        fallbackEligible = true
-      )
+      if (openWithoutSession) {
+        openCustomTabWithoutSession()
+      } else {
+        failLaunch(
+          "ERR_TWA_NO_BROWSER",
+          "Could not connect to the browser's Custom Tabs service.",
+          null,
+          fallbackEligible = true
+        )
+      }
     }
+  }
+
+  /**
+   * Creates the browser session, retrying a transient `null` result. Some
+   * browsers (observed on SDK 35/36 devices) return `null` from `newSession`
+   * intermittently, especially right after a process restart, even though a
+   * retry succeeds.
+   */
+  private fun createSession(
+    client: CustomTabsClient,
+    attempt: Int,
+    onSession: (CustomTabsSession) -> Unit
+  ) {
+    if (launchSettled) {
+      unbind()
+      return
+    }
+
+    val newSession = requestSession(client)
+    if (newSession != null) {
+      session = newSession
+      onSession(newSession)
+      return
+    }
+
+    if (attempt >= SESSION_MAX_ATTEMPTS) {
+      Log.w(
+        TAG,
+        "The browser returned a null Custom Tabs session after $attempt attempts."
+      )
+      handleSessionUnavailable()
+      return
+    }
+
+    Log.i(
+      TAG,
+      "The browser returned a null Custom Tabs session; retrying " +
+        "(${attempt + 1}/$SESSION_MAX_ATTEMPTS)."
+    )
+    handler.postDelayed(
+      {
+        if (!launchSettled) {
+          createSession(client, attempt + 1, onSession)
+        }
+      },
+      SESSION_RETRY_DELAY_MS
+    )
+  }
+
+  /**
+   * Requests a session through the current API first and falls back to the
+   * legacy overload when the browser (or an older androidx.browser) does not
+   * support it.
+   */
+  private fun requestSession(client: CustomTabsClient): CustomTabsSession? {
+    val modern = runCatching { client.newSession(sessionCallback, SESSION_ID) }
+    modern.getOrNull()?.let { return it }
+
+    return runCatching { client.newSession(sessionCallback) }.getOrNull()
+  }
+
+  /**
+   * Called when the browser will not provide a session. Custom Tabs can still
+   * open the URL without one; a TWA cannot, so it becomes a fallback-eligible
+   * launch failure.
+   */
+  private fun handleSessionUnavailable() {
+    if (launchSettled) {
+      return
+    }
+
+    if (openWithoutSession) {
+      Log.i(TAG, "The browser does not provide a session; opening Custom Tabs without one.")
+      openCustomTabWithoutSession()
+      return
+    }
+
+    failLaunch(
+      "ERR_TWA_LAUNCH_FAILED",
+      "The browser could not create a Custom Tabs session.",
+      null,
+      fallbackEligible = true
+    )
+  }
+
+  private fun failConnect(message: String, cause: Throwable?) {
+    if (openWithoutSession) {
+      Log.w(TAG, "$message Opening Custom Tabs without a browser session.", cause)
+      openCustomTabWithoutSession()
+      return
+    }
+
+    failLaunch("ERR_TWA_LAUNCH_FAILED", message, cause, fallbackEligible = true)
   }
 
   private fun openCustomTab(currentSession: CustomTabsSession, uri: Uri) {
@@ -417,11 +567,67 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       customTabsIntent.launchUrl(activity, uri)
 
       launchSettled = true
+      handler.removeCallbacks(connectTimeoutRunnable)
       callback?.onLaunched()
 
       if (isPostMessageEnabled()) {
         handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
       }
+    } catch (error: Exception) {
+      failLaunch(
+        "ERR_TWA_FALLBACK_FAILED",
+        error.message ?: "The Custom Tabs fallback could not be launched.",
+        error,
+        fallbackEligible = false
+      )
+    }
+  }
+
+  /**
+   * Last-resort Custom Tabs launch that does not need a browser session. It is
+   * used when the browser refuses to create a session (or never connects), so
+   * that a session problem cannot turn into "the app does nothing". PostMessage
+   * is unavailable on this path, which is reported as a channel error.
+   */
+  private fun openCustomTabWithoutSession() {
+    if (launchSettled) {
+      return
+    }
+
+    val providerPackage = providerPackage
+    val targetUri = uri
+    if (providerPackage == null || targetUri == null) {
+      failLaunch(
+        "ERR_TWA_FALLBACK_FAILED",
+        "The Custom Tabs fallback has no target browser package.",
+        null,
+        fallbackEligible = false
+      )
+      return
+    }
+
+    try {
+      val customTabsIntent = CustomTabsIntent.Builder().build()
+      customTabsIntent.intent.setPackage(providerPackage)
+      customTabsIntent.launchUrl(activity, targetUri)
+
+      launchSettled = true
+      handler.removeCallbacks(launchTimeoutRunnable)
+      handler.removeCallbacks(connectTimeoutRunnable)
+      handler.removeCallbacks(splashTimeoutRunnable)
+      unbind()
+      session = null
+
+      if (isPostMessageEnabled()) {
+        emitChannelError(
+          "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+          "The browser could not create a Custom Tabs session, so the PostMessage channel " +
+            "is unavailable. The URL was still opened in Custom Tabs.",
+          null
+        )
+      }
+
+      callback?.onLaunched()
     } catch (error: Exception) {
       failLaunch(
         "ERR_TWA_FALLBACK_FAILED",
@@ -696,7 +902,10 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       return
     }
 
+    handler.postDelayed(splashTimeoutRunnable, SPLASH_TIMEOUT_MS)
+
     TwaSplashScreen.prepare(activity, provider, currentSession, config) { params ->
+      handler.removeCallbacks(splashTimeoutRunnable)
       if (launchSettled) {
         return@prepare
       }
@@ -752,6 +961,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
       launchSettled = true
       handler.removeCallbacks(launchTimeoutRunnable)
+      handler.removeCallbacks(splashTimeoutRunnable)
+      handler.removeCallbacks(connectTimeoutRunnable)
       callback?.onLaunched()
 
       if (isPostMessageEnabled()) {
@@ -804,6 +1015,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
     launchSettled = true
     handler.removeCallbacks(launchTimeoutRunnable)
+    handler.removeCallbacks(splashTimeoutRunnable)
+    handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(channelTimeoutRunnable)
     cancelAllLaunchValidationTimeouts()
     unbind()
@@ -832,5 +1045,19 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     const val VALIDATION_RETRY_DELAY_MS = 1_500L
     const val VALIDATION_ATTEMPT_TIMEOUT_MS = 10_000L
     const val CHANNEL_TIMEOUT_MS = 25_000L
+
+    // The same stable id used by android-browser-helper's TwaLauncher, so the
+    // browser can restore session state across launches/process restarts.
+    const val SESSION_ID = 96375
+    const val SESSION_MAX_ATTEMPTS = 3
+    const val SESSION_RETRY_DELAY_MS = 300L
+
+    // Custom Tabs can open without a session, so do not wait for the full
+    // launch timeout before falling back to a session-less launch.
+    const val CUSTOM_TABS_CONNECT_TIMEOUT_MS = 15_000L
+
+    // The splash screen is optional; never let it block an otherwise verified
+    // launch.
+    const val SPLASH_TIMEOUT_MS = 10_000L
   }
 }

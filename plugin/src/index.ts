@@ -21,9 +21,20 @@ const SPLASH_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
 </paths>
 `;
 
+// TwaProviderPicker (android-browser-helper) resolves the browser with a
+// VIEW/BROWSABLE intent on `http:`, so both schemes must be visible on
+// Android 11+. Expo's own template declares this query for `https` only.
+const VIEW_SCHEMES = ['http', 'https'];
+
 type ManifestProvider = {
   $: Record<string, string>;
   'meta-data'?: { $: Record<string, string> }[];
+};
+
+type ViewQueryIntent = {
+  action?: { $: Record<string, string> }[];
+  category?: { $: Record<string, string> }[];
+  data?: { $?: Record<string, string | undefined> }[];
 };
 
 /**
@@ -58,16 +69,43 @@ const withExpoTwaBridge: ConfigPlugin = (config) => {
       });
     }
 
-    if (!hasIntent(VIEW_ACTION, BROWSABLE_CATEGORY)) {
+    const isViewBrowsable = (intent: ViewQueryIntent) =>
+      intent.action?.some(
+        (item) => item.$['android:name'] === VIEW_ACTION
+      ) === true &&
+      intent.category?.some(
+        (item) => item.$['android:name'] === BROWSABLE_CATEGORY
+      ) === true;
+
+    const viewIntents = queries.flatMap(
+      (query) => query.intent ?? []
+    ) as ViewQueryIntent[];
+
+    const declaredViewSchemes = new Set(
+      viewIntents
+        .filter(isViewBrowsable)
+        .flatMap((intent) =>
+          (intent.data ?? [])
+            .map((entry) => entry.$?.['android:scheme'])
+            .filter((scheme): scheme is string => typeof scheme === 'string')
+        )
+    );
+    const missingViewSchemes = VIEW_SCHEMES.filter(
+      (scheme) => !declaredViewSchemes.has(scheme)
+    );
+
+    // Check the schemes, not just the action/category: Expo already declares a
+    // VIEW/BROWSABLE query for `https`, and skipping the whole query leaves
+    // `http` invisible, which hides browsers from TwaProviderPicker.
+    if (missingViewSchemes.length > 0) {
       queries.push({
         intent: [
           {
             action: [{ $: { 'android:name': VIEW_ACTION } }],
             category: [{ $: { 'android:name': BROWSABLE_CATEGORY } }],
-            data: [
-              { $: { 'android:scheme': 'http' } },
-              { $: { 'android:scheme': 'https' } },
-            ],
+            data: missingViewSchemes.map((scheme) => ({
+              $: { 'android:scheme': scheme },
+            })),
           },
         ],
       });

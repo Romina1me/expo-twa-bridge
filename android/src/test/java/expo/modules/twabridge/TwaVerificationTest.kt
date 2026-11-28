@@ -83,6 +83,31 @@ class TwaVerificationTest {
   }
 
   @Test
+  fun `strict makes three timeout attempts before rejecting`() {
+    val decisions = (1..3).map { attempt ->
+      VerificationPolicy.onResult(
+        mode = VerificationMode.STRICT,
+        validated = false,
+        attempt = attempt,
+        maxAttempts = 3,
+        failureCode = "ERR_TWA_VERIFICATION_TIMEOUT",
+        failureMessage = "timed out"
+      )
+    }
+
+    assertEquals(
+      listOf(VerificationDecision.Retry, VerificationDecision.Retry),
+      decisions.take(2)
+    )
+    val last = decisions[2]
+    assertTrue(last is VerificationDecision.Reject)
+    assertEquals(
+      "ERR_TWA_VERIFICATION_TIMEOUT",
+      (last as VerificationDecision.Reject).code
+    )
+  }
+
+  @Test
   fun `strict retries a per attempt verification timeout`() {
     assertEquals(
       VerificationDecision.Retry,

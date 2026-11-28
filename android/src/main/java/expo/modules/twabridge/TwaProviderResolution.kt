@@ -143,7 +143,10 @@ internal object TwaProviderResolver {
       return inspect(packageManager, requestedPackage)
     }
 
-    val action = TwaProviderPicker.pickProvider(packageManager)
+    // A PackageManager failure must not escape as an untyped launch error; an
+    // empty capability set lets the configured fallback policy decide.
+    val action = runCatching { TwaProviderPicker.pickProvider(packageManager) }.getOrNull()
+      ?: return ProviderCapabilities(null, false, false, false, false)
     val provider = action.provider
     return when (action.launchMode) {
       TwaProviderPicker.LaunchMode.TRUSTED_WEB_ACTIVITY ->
@@ -156,18 +159,14 @@ internal object TwaProviderResolver {
   }
 
   fun inspect(packageManager: PackageManager, packageName: String): ProviderCapabilities {
-    val installed = try {
-      packageManager.getPackageInfo(packageName, 0)
-      true
-    } catch (_: PackageManager.NameNotFoundException) {
-      false
-    }
+    val installed = runCatching { packageManager.getPackageInfo(packageName, 0) }.isSuccess
 
     if (!installed) {
       return ProviderCapabilities(packageName, false, false, false, true)
     }
 
-    val services = queryCustomTabsServices(packageManager, packageName)
+    val services = runCatching { queryCustomTabsServices(packageManager, packageName) }
+      .getOrDefault(emptyList())
     if (services.isEmpty()) {
       return ProviderCapabilities(packageName, true, false, false, true)
     }

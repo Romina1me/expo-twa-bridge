@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   ActivityIndicator,
   Button,
@@ -38,45 +38,10 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [launchMode, setLaunchMode] = useState<TwaLaunchMode | null>(null);
 
-  const [channelReady, setChannelReady] = useState(false);
-  const [channelError, setChannelError] = useState<string | null>(null);
-  const [lastMessage, setLastMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    const subscriptions = [
-      ExpoTwaBridge.addChannelReadyListener(() => {
-        setChannelReady(true);
-        setChannelError(null);
-      }),
-      ExpoTwaBridge.addChannelClosedListener(() => {
-        setChannelReady(false);
-      }),
-      ExpoTwaBridge.addChannelErrorListener((event) => {
-        setChannelReady(false);
-        setChannelError(`${event.code}: ${event.message}`);
-      }),
-      ExpoTwaBridge.addMessageListener((event) => {
-        setLastMessage(event.data);
-
-        // Minimal PING/PONG: reply to the web page when it sends PING.
-        if (event.data === 'PING') {
-          ExpoTwaBridge.postMessage('PONG').catch((postError) => {
-            setChannelError(formatError(postError));
-          });
-        }
-      }),
-    ];
-
-    return () => subscriptions.forEach((subscription) => subscription.remove());
-  }, []);
-
   async function handleLaunch() {
     setIsLaunching(true);
     setError(null);
     setLaunchMode(null);
-    setChannelReady(false);
-    setChannelError(null);
-    setLastMessage(null);
 
     try {
       const result = await ExpoTwaBridge.launch({
@@ -91,25 +56,14 @@ export default function App() {
             ? PREVIEW_WEBVIEW_BROWSER_PACKAGE
             : browserPackage.trim() || undefined,
         splashScreen: {
-          image: require('./assets/splash.png'),
           backgroundColor: '#0B7285',
         },
-        postMessage: {},
       });
       setLaunchMode(result.mode);
     } catch (launchError) {
       setError(formatError(launchError));
     } finally {
       setIsLaunching(false);
-    }
-  }
-
-  async function handleSendPing() {
-    try {
-      await ExpoTwaBridge.postMessage('PING');
-      setChannelError(null);
-    } catch (postError) {
-      setChannelError(formatError(postError));
     }
   }
 
@@ -167,7 +121,7 @@ export default function App() {
           {fallback === 'webview' ? (
             <Text style={styles.hint}>
               Preview mode: an unavailable browser package is passed so the
-              fullscreen WebView fallback opens. PostMessage is unavailable.
+              fullscreen WebView fallback opens.
             </Text>
           ) : null}
         </View>
@@ -208,24 +162,6 @@ export default function App() {
                 : 'WebView fallback'}
           </Text>
         ) : null}
-
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>PostMessage</Text>
-          <Text style={styles.status}>
-            Channel: {channelReady ? 'ready' : 'not connected'}
-          </Text>
-          <Text style={styles.message}>
-            Last message: {lastMessage ?? 'none'}
-          </Text>
-          {channelError ? (
-            <Text style={styles.error}>{channelError}</Text>
-          ) : null}
-          <Button
-            title="Send PING"
-            onPress={handleSendPing}
-            disabled={!channelReady}
-          />
-        </View>
       </ScrollView>
     </SafeAreaView>
   );
@@ -317,20 +253,7 @@ const styles = StyleSheet.create({
   error: {
     color: '#b00020',
   },
-  card: {
-    backgroundColor: '#ffffff',
-    borderRadius: 10,
-    gap: 12,
-    padding: 16,
-  },
-  cardTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-  },
   status: {
     color: '#333333',
-  },
-  message: {
-    color: '#555555',
   },
 });
