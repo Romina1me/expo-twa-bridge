@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-11-28)
 
 - Fix intermittent launch failures where tapping the launch button did nothing.
   Browsers on newer Android releases (for example the Galaxy S24 FE on
