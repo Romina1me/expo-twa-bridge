@@ -35,7 +35,7 @@ declare class ExpoTwaBridgeNativeModule extends NativeModule<ExpoTwaBridgeModule
         targetOrigin: string | null;
       } | null;
       splashScreen: {
-        image: string;
+        image: string | null;
         backgroundColor: string | null;
       } | null;
     } | null,
@@ -58,7 +58,12 @@ function parseLaunchMode(value: string): TwaLaunchMode {
   );
 }
 
-function resolveSplashImage(image: string | number): string {
+function resolveSplashImage(
+  image: string | number | undefined
+): string | null {
+  if (image === undefined) {
+    return null;
+  }
   if (typeof image === 'string') {
     const trimmed = image.trim();
     if (trimmed.length > 0) {

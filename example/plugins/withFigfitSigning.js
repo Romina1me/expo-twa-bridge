@@ -17,49 +17,42 @@ const FIGFIT_SIGNING_CONFIG = `    signingConfigs {
             keyPassword keystoreProperties['keyPassword']
         }`;
 
-const DEBUG_BUILD_TYPE = `        debug {
-            signingConfig signingConfigs.figfit
-        }`;
-
 /**
- * Signs the debug build with the figfit keystore (example/figfit.keystore,
- * credentials in example/keystore.properties) so the installed dev build's
- * signature matches the SHA-256 fingerprint declared in assetlinks.json and
- * the TWA launches in verified fullscreen mode.
+ * Signs every build type with the figfit keystore (example/figfit.keystore,
+ * credentials in example/keystore.properties) so the installed app's signature
+ * matches the SHA-256 fingerprint declared in assetlinks.json.
+ *
+ * The Expo template signs `release` with the debug keystore, whose SHA-256 does
+ * not match assetlinks.json. That makes Digital Asset Links verification fail
+ * in release builds even though the file is correct, so every build type must
+ * use the figfit key.
  */
 const withFigfitSigning = (config) =>
   withAppBuildGradle(config, (config) => {
     let contents = config.modResults.contents;
 
-    if (contents.includes('signingConfigs.figfit')) {
-      return config;
+    if (!contents.includes('keystorePropertiesFile')) {
+      if (!contents.includes('\nandroid {')) {
+        throw new Error(
+          'withFigfitSigning: could not find the `android {` block in android/app/build.gradle'
+        );
+      }
+      contents = contents.replace('\nandroid {', `\n${KEYSTORE_PROPS_BLOCK}`);
     }
 
-    if (!contents.includes('\nandroid {')) {
-      throw new Error(
-        'withFigfitSigning: could not find the `android {` block in android/app/build.gradle'
-      );
-    }
-    if (!contents.includes('    signingConfigs {')) {
-      throw new Error(
-        'withFigfitSigning: could not find the `signingConfigs {` block in android/app/build.gradle'
-      );
-    }
-    if (
-      !contents.includes(
-        '        debug {\n            signingConfig signingConfigs.debug\n        }'
-      )
-    ) {
-      throw new Error(
-        'withFigfitSigning: could not find the debug buildType block in android/app/build.gradle'
-      );
+    if (!contents.includes('signingConfigs.figfit')) {
+      if (!contents.includes('    signingConfigs {')) {
+        throw new Error(
+          'withFigfitSigning: could not find the `signingConfigs {` block in android/app/build.gradle'
+        );
+      }
+      contents = contents.replace('    signingConfigs {', FIGFIT_SIGNING_CONFIG);
     }
 
-    contents = contents.replace('\nandroid {', `\n${KEYSTORE_PROPS_BLOCK}`);
-    contents = contents.replace('    signingConfigs {', FIGFIT_SIGNING_CONFIG);
+    // Replace every build type's signing config, including release.
     contents = contents.replace(
-      '        debug {\n            signingConfig signingConfigs.debug\n        }',
-      DEBUG_BUILD_TYPE
+      /signingConfig signingConfigs\.debug/g,
+      'signingConfig signingConfigs.figfit'
     );
 
     config.modResults.contents = contents;

@@ -21,6 +21,8 @@ android {
 }
 
 dependencies {
-  implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.7.4'
+  implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.8.0'
+  // FileProvider, used to hand the splash image to the browser.
+  implementation 'androidx.core:core:1.17.0'
   testImplementation 'junit:junit:4.13.2'
 }

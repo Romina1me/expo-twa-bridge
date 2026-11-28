@@ -45,4 +45,21 @@ class TwaLaunchOptionsTest {
     assertNull(options.postMessage)
     assertNull(options.splashScreen)
   }
+
+  @Test
+  fun `splash screen converts without an image`() {
+    val options = recordFromMap<TwaLaunchOptionsRecord>(
+      mapOf(
+        "splashScreen" to mapOf(
+          "image" to null,
+          "backgroundColor" to "#0B7285"
+        )
+      ),
+      FakeConverterContext
+    )
+
+    assertNotNull(options.splashScreen)
+    assertNull(options.splashScreen?.image)
+    assertEquals("#0B7285", options.splashScreen?.backgroundColor)
+  }
 }
