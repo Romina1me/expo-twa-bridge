@@ -18,7 +18,8 @@ private val DEFAULT_SPLASH_BACKGROUND_COLOR = Color.WHITE
 
 private data class PostMessageConfig(
   val sourceOrigin: String,
-  val targetOrigin: String
+  val targetOrigin: String,
+  val autoReconnect: Boolean
 )
 
 class ExpoTwaBridgeModule : Module() {
@@ -27,7 +28,14 @@ class ExpoTwaBridgeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("ExpoTwaBridge")
 
-    Events("onMessage", "onChannelReady", "onChannelError", "onChannelClosed")
+    Events(
+      "onMessage",
+      "onChannelReady",
+      "onChannelError",
+      "onChannelClosed",
+      "onNavigationEvent",
+      "onServiceDisconnected"
+    )
 
     AsyncFunction("launch") {
         url: String,
@@ -139,6 +147,7 @@ class ExpoTwaBridgeModule : Module() {
             "Launch request: url=$url, fallback=${fallbackPolicy.value}, " +
               "verification=${verificationMode.value}, " +
               "requestedPackage=$requestedPackage, resolvedProvider=$providerPackage, " +
+              "providerVersion=${providerVersionOf(activity, providerPackage)}, " +
               "twa=${capabilities.supportsTwa}, customTabs=${capabilities.supportsCustomTabs}, " +
               "decision=${decision.strategy}"
           )
@@ -169,6 +178,7 @@ class ExpoTwaBridgeModule : Module() {
                 uri,
                 postMessageConfig?.sourceOrigin,
                 postMessageConfig?.targetOrigin,
+                postMessageConfig?.autoReconnect ?: false,
                 createCallback(
                   activity = activity,
                   uri = uri,
@@ -225,6 +235,7 @@ class ExpoTwaBridgeModule : Module() {
                 splashScreenConfig,
                 postMessageConfig?.sourceOrigin,
                 postMessageConfig?.targetOrigin,
+                postMessageConfig?.autoReconnect ?: false,
                 createCallback(
                   activity = activity,
                   uri = uri,
@@ -356,6 +367,7 @@ class ExpoTwaBridgeModule : Module() {
           uri,
           postMessageConfig?.sourceOrigin,
           postMessageConfig?.targetOrigin,
+          postMessageConfig?.autoReconnect ?: false,
           createCallback(
             activity = activity,
             uri = uri,
@@ -368,6 +380,14 @@ class ExpoTwaBridgeModule : Module() {
             immersive = immersive
           )
         )
+      }
+
+      override fun onNavigationEvent(signal: NavigationSignal) {
+        sendEvent("onNavigationEvent", mapOf("signal" to signal.value))
+      }
+
+      override fun onServiceDisconnected() {
+        sendEvent("onServiceDisconnected")
       }
 
       override fun onChannelReady() {
@@ -389,6 +409,20 @@ class ExpoTwaBridgeModule : Module() {
         sendEvent("onMessage", mapOf("data" to data))
       }
     }
+
+  /**
+   * The provider's version name for diagnostics. Browser rendering
+   * regressions are version specific, so the version belongs in the log line
+   * that also names the provider.
+   */
+  private fun providerVersionOf(context: android.content.Context, packageName: String?): String {
+    if (packageName == null) {
+      return "none"
+    }
+    return runCatching {
+      context.packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
+    }.getOrDefault("unknown")
+  }
 
   private fun launchWebViewFallback(
     activity: Activity,
@@ -455,7 +489,7 @@ class ExpoTwaBridgeModule : Module() {
       options.targetOrigin == null -> source
       else -> parseOrigin(options.targetOrigin!!) ?: return null
     }
-    return PostMessageConfig(source, target)
+    return PostMessageConfig(source, target, options.autoReconnect)
   }
 
   private fun parseSplashScreenConfig(

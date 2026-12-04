@@ -16,6 +16,7 @@ class TwaLaunchOptionsRecord : Record {
 class TwaPostMessageOptionsRecord : Record {
   @Field var sourceOrigin: String? = null
   @Field var targetOrigin: String? = null
+  @Field var autoReconnect: Boolean = false
 }
 
 class TwaSplashScreenOptionsRecord : Record {

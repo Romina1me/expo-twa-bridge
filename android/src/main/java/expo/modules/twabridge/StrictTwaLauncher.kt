@@ -31,6 +31,7 @@ import androidx.browser.trusted.TrustedWebActivityIntentBuilder
 internal class StrictTwaLauncher(private val activity: Activity) {
 
   internal interface Callback {
+    /** The browser accepted the TWA intent (or the Custom Tab). Not a render signal. */
     fun onLaunched()
 
     /**
@@ -39,6 +40,13 @@ internal class StrictTwaLauncher(private val activity: Activity) {
      * and configuration failures are never fallback-eligible.
      */
     fun onError(code: String, message: String, cause: Throwable?, fallbackEligible: Boolean)
+
+    /** A navigation event reported by the browser, or a diagnostic timeout. */
+    fun onNavigationEvent(signal: NavigationSignal)
+
+    /** The browser's Custom Tabs service disconnected after the launch settled. */
+    fun onServiceDisconnected()
+
     fun onChannelReady()
     fun onChannelError(code: String, message: String)
     fun onChannelClosed()
@@ -46,6 +54,13 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   }
 
   private val handler = Handler(Looper.getMainLooper())
+
+  /**
+   * The Custom Tabs service is bound through the Application context, not the
+   * Activity: the connection has to outlive Activity recreation, and unbinding
+   * through a destroyed Activity leaks the service connection.
+   */
+  private val appContext = activity.applicationContext
 
   private var connection: CustomTabsServiceConnection? = null
   private var session: CustomTabsSession? = null
@@ -62,6 +77,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   private var postMessageSourceOrigin: String? = null
   private var postMessageTargetOrigin: String? = null
+  private var postMessageAutoReconnect = false
   private var postMessageValidationComplete = false
   private var postMessageValidated = false
   private var navigationFinished = false
@@ -76,6 +92,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var callback: Callback? = null
   private var launchSettled = false
   private var openWithoutSession = false
+  private var timeline = LaunchTimeline()
+  private var sawNavigationEvent = false
 
   private val launchTimeoutRunnable = Runnable {
     if (launchSettled) {
@@ -161,6 +179,26 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     )
   }
 
+  /**
+   * Diagnostics only. A TWA whose page never starts loading produces no
+   * navigation callback at all, which is otherwise indistinguishable from a
+   * healthy launch. This reports that absence; it never fails or replaces the
+   * launch, because Android cannot tell a slow page from a page that will never
+   * paint.
+   */
+  private val firstNavigationTimeoutRunnable = Runnable {
+    if (sawNavigationEvent || !launchSettled) {
+      return@Runnable
+    }
+    Log.w(
+      TAG,
+      "No navigation event arrived within " +
+        "${FIRST_NAVIGATION_TIMEOUT_MS / 1000} seconds of the launch. " +
+        "The page may not have started loading. Timeline: ${timeline.summary()}"
+    )
+    callback?.onNavigationEvent(NavigationSignal.FIRST_NAVIGATION_TIMEOUT)
+  }
+
   private val sessionCallback = object : CustomTabsCallback() {
     override fun onRelationshipValidationResult(
       relation: Int,
@@ -177,9 +215,24 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
 
     override fun onNavigationEvent(navigationEvent: Int, extras: Bundle?) {
-      if (navigationEvent == NAVIGATION_FINISHED) {
+      val signal = NavigationSignal.fromNavigationEvent(navigationEvent) ?: return
+
+      if (!sawNavigationEvent) {
+        sawNavigationEvent = true
+        handler.removeCallbacks(firstNavigationTimeoutRunnable)
+      }
+
+      timeline.mark(signal.value)
+      Log.i(TAG, "Navigation event: ${signal.value} (${timeline.summary()})")
+      callback?.onNavigationEvent(signal)
+
+      if (signal == NavigationSignal.FINISHED) {
         navigationFinished = true
-        maybeRequestPostMessageChannel()
+        if (shouldReconnectChannel()) {
+          reconnectPostMessageChannel()
+        } else {
+          maybeRequestPostMessageChannel()
+        }
       }
     }
 
@@ -222,6 +275,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     splashScreen: SplashScreenConfig?,
     postMessageSourceOrigin: String?,
     postMessageTargetOrigin: String?,
+    postMessageAutoReconnect: Boolean,
     callback: Callback
   ) {
     prepareLaunch(
@@ -231,6 +285,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       splashScreen,
       postMessageSourceOrigin,
       postMessageTargetOrigin,
+      postMessageAutoReconnect,
       callback
     )
     this.displayMode = displayMode
@@ -281,6 +336,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     uri: Uri,
     postMessageSourceOrigin: String?,
     postMessageTargetOrigin: String?,
+    postMessageAutoReconnect: Boolean,
     callback: Callback
   ) {
     prepareLaunch(
@@ -290,6 +346,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       null,
       postMessageSourceOrigin,
       postMessageTargetOrigin,
+      postMessageAutoReconnect,
       callback
     )
 
@@ -321,18 +378,39 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   fun isPostMessageReady(): Boolean = channelReady && !channelClosedEmitted
 
+  /**
+   * Releases the browser connection.
+   *
+   * A launch that has not settled yet is rejected instead of being abandoned.
+   * Every `launch()` call owns a Promise, and silently dropping it leaves the
+   * caller's `await` pending forever. This is what a second tap used to do to
+   * the first one.
+   */
   fun destroy() {
     val wasChannelActive = isPostMessageEnabled() && (channelReady || channelRequested)
+    val wasPending = !launchSettled
 
     launchSettled = true
     handler.removeCallbacks(launchTimeoutRunnable)
     handler.removeCallbacks(splashTimeoutRunnable)
     handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(channelTimeoutRunnable)
+    handler.removeCallbacks(firstNavigationTimeoutRunnable)
     cancelAllLaunchValidationTimeouts()
     unbind()
     session = null
     channelReady = false
+
+    if (wasPending) {
+      Log.i(TAG, "The launch was cancelled before it settled; rejecting it.")
+      callback?.onError(
+        "ERR_TWA_LAUNCH_CANCELLED",
+        "The launch was cancelled before it completed, usually because another launch " +
+          "started or the module was destroyed.",
+        null,
+        fallbackEligible = false
+      )
+    }
 
     if (wasChannelActive) {
       emitChannelClosed()
@@ -348,12 +426,14 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     splashScreen: SplashScreenConfig?,
     postMessageSourceOrigin: String?,
     postMessageTargetOrigin: String?,
+    postMessageAutoReconnect: Boolean,
     callback: Callback
   ) {
     handler.removeCallbacks(launchTimeoutRunnable)
     handler.removeCallbacks(splashTimeoutRunnable)
     handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(channelTimeoutRunnable)
+    handler.removeCallbacks(firstNavigationTimeoutRunnable)
     cancelAllLaunchValidationTimeouts()
 
     this.providerPackage = providerPackage
@@ -367,6 +447,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     this.additionalTrustedOrigins = emptyList()
     this.postMessageSourceOrigin = postMessageSourceOrigin
     this.postMessageTargetOrigin = postMessageTargetOrigin
+    this.postMessageAutoReconnect = postMessageAutoReconnect
     this.callback = callback
     this.pendingLaunchOrigins = mutableSetOf()
     this.launchValidationAttempts = mutableMapOf()
@@ -380,27 +461,50 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     this.channelClosedEmitted = false
     this.postMessageValidationComplete = false
     this.postMessageValidated = false
+    this.timeline = LaunchTimeline()
+    this.sawNavigationEvent = false
   }
 
   /**
    * Binds the browser's Custom Tabs service and hands a ready session to
    * [onSession]. Bind, warmup and session creation failures reject the launch
    * as fallback-eligible browser problems.
+   *
+   * The binding deliberately preserves process priority. The browser is about
+   * to be launched, and `bindCustomTabsService` sets `BIND_WAIVE_PRIORITY`,
+   * which tells the OS this binding does not keep the browser process
+   * important. On memory-aggressive devices the browser can then be reclaimed
+   * between the bind and the intent dispatch, which shows up as a TWA window
+   * that opens and never paints. `bindCustomTabsServicePreservePriority` is the
+   * same call without that flag, and is what android-browser-helper's own
+   * `TwaLauncher` uses for exactly this reason.
    */
   private fun connect(providerPackage: String, onSession: (CustomTabsSession) -> Unit) {
     val serviceConnection = object : CustomTabsServiceConnection() {
       override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
+        timeline.mark("connected")
+        Log.i(
+          TAG,
+          "Custom Tabs service connected: component=${name.flattenToShortString()}, " +
+            "elapsed=${timeline.elapsedMs()}ms"
+        )
+
         if (launchSettled) {
+          Log.i(TAG, "The service connected after the launch settled; unbinding.")
           unbind()
           return
         }
 
         try {
           // warmup() is only a performance hint and browsers are allowed to
-          // reject it, so a false result must not abort the launch.
-          if (!client.warmup(0)) {
-            Log.i(TAG, "The browser rejected the Custom Tabs warmup request; continuing.")
-          }
+          // reject it, so a false result must not abort the launch. It is
+          // requested before the session and any validateRelationship call:
+          // Chrome requires warmup to have been called before validating a
+          // relationship, and validating too early is a plausible source of a
+          // spurious first cold-start negative.
+          val warmed = runCatching { client.warmup(0) }.getOrDefault(false)
+          timeline.mark("warmup")
+          Log.i(TAG, "Custom Tabs warmup requested: accepted=$warmed")
           createSession(client, attempt = 1, onSession)
         } catch (error: Exception) {
           failConnect(
@@ -411,6 +515,9 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       }
 
       override fun onServiceDisconnected(name: ComponentName) {
+        Log.w(TAG, "Custom Tabs service disconnected: component=${name.flattenToShortString()}")
+        timeline.mark("disconnected")
+
         if (!launchSettled) {
           if (openWithoutSession) {
             openCustomTabWithoutSession()
@@ -427,6 +534,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
         session = null
         channelReady = false
+        callback?.onServiceDisconnected()
         emitChannelClosed()
       }
     }
@@ -434,7 +542,11 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     connection = serviceConnection
 
     val bound = try {
-      CustomTabsClient.bindCustomTabsService(activity, providerPackage, serviceConnection)
+      CustomTabsClient.bindCustomTabsServicePreservePriority(
+        appContext,
+        providerPackage,
+        serviceConnection
+      )
     } catch (error: Exception) {
       failConnect(
         error.message ?: "Could not bind to the browser's Custom Tabs service.",
@@ -442,6 +554,11 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       )
       return
     }
+
+    Log.i(
+      TAG,
+      "Bound to the $providerPackage Custom Tabs service: accepted=$bound (priority preserved)"
+    )
 
     if (!bound) {
       if (openWithoutSession) {
@@ -476,6 +593,12 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     val newSession = requestSession(client)
     if (newSession != null) {
       session = newSession
+      timeline.mark("session")
+      Log.i(
+        TAG,
+        "Custom Tabs session created after $attempt attempt(s), " +
+          "elapsed=${timeline.elapsedMs()}ms"
+      )
       onSession(newSession)
       return
     }
@@ -561,18 +684,34 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       return
     }
 
+    if (!canLaunchFromActivity()) {
+      failLaunch(
+        "ERR_TWA_NO_ACTIVITY",
+        "The Activity that requested the launch is no longer available.",
+        null,
+        fallbackEligible = false
+      )
+      return
+    }
+
     try {
       val customTabsIntent = CustomTabsIntent.Builder(currentSession).build()
       customTabsIntent.intent.setPackage(providerPackage)
       customTabsIntent.launchUrl(activity, uri)
 
+      timeline.mark("dispatched")
       launchSettled = true
       handler.removeCallbacks(connectTimeoutRunnable)
+      Log.i(
+        TAG,
+        "Custom Tab dispatched to $providerPackage: url=$uri, timeline=${timeline.summary()}"
+      )
       callback?.onLaunched()
 
       if (isPostMessageEnabled()) {
         handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
       }
+      handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
     } catch (error: Exception) {
       failLaunch(
         "ERR_TWA_FALLBACK_FAILED",
@@ -606,17 +745,34 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       return
     }
 
+    if (!canLaunchFromActivity()) {
+      failLaunch(
+        "ERR_TWA_NO_ACTIVITY",
+        "The Activity that requested the launch is no longer available.",
+        null,
+        fallbackEligible = false
+      )
+      return
+    }
+
     try {
       val customTabsIntent = CustomTabsIntent.Builder().build()
       customTabsIntent.intent.setPackage(providerPackage)
       customTabsIntent.launchUrl(activity, targetUri)
 
+      timeline.mark("dispatched")
       launchSettled = true
       handler.removeCallbacks(launchTimeoutRunnable)
       handler.removeCallbacks(connectTimeoutRunnable)
       handler.removeCallbacks(splashTimeoutRunnable)
       unbind()
       session = null
+
+      Log.i(
+        TAG,
+        "Custom Tab (no session) dispatched to $providerPackage: url=$targetUri, " +
+          "timeline=${timeline.summary()}"
+      )
 
       if (isPostMessageEnabled()) {
         emitChannelError(
@@ -628,6 +784,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       }
 
       callback?.onLaunched()
+      handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
     } catch (error: Exception) {
       failLaunch(
         "ERR_TWA_FALLBACK_FAILED",
@@ -839,6 +996,92 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     maybeRequestPostMessageChannel()
   }
 
+  /**
+   * Returns whether the finished navigation should re-open a channel that the
+   * browser closed on a previous document.
+   *
+   * Chrome closes the channel whenever the page commits a cross-document
+   * navigation and expects the client to request a new one for the new
+   * document. Only re-request when the channel was previously open and no
+   * terminal failure was reported, so a rejected channel is never retried and
+   * a healthy channel is never torn down by an unrelated navigation event.
+   */
+  private fun shouldReconnectChannel(): Boolean =
+    PostMessageReconnectPolicy.shouldReconnect(
+      PostMessageChannelState(
+        autoReconnect = postMessageAutoReconnect,
+        launchSettled = launchSettled,
+        postMessageEnabled = isPostMessageEnabled(),
+        validated = postMessageValidated,
+        channelReady = channelReady,
+        channelErrored = channelErrorEmitted
+      )
+    )
+
+  /**
+   * Re-requests the PostMessage channel for the document loaded by the
+   * navigation that just finished.
+   *
+   * The browser discards the old port on the new document, so the page gets a
+   * fresh `MessagePort` and a new `onChannelReady`. `onChannelClosed` is
+   * emitted first so apps can observe the gap instead of writing into a dead
+   * channel.
+   */
+  private fun reconnectPostMessageChannel() {
+    if (!shouldReconnectChannel()) {
+      maybeRequestPostMessageChannel()
+      return
+    }
+
+    val currentSession = session ?: return
+    val sourceOrigin = postMessageSourceOrigin ?: return
+    val targetOrigin = postMessageTargetOrigin ?: return
+
+    Log.i(TAG, "PostMessage channel closed by navigation; reconnecting.")
+
+    // Report the old channel as closed, then re-arm the latches so the new
+    // channel can become ready. This is not a terminal state: the flags below
+    // are cleared again so `onMessageChannelReady` is accepted for the new
+    // document.
+    emitChannelClosed()
+    channelReady = false
+    channelRequested = false
+    channelClosedEmitted = false
+
+    handler.removeCallbacks(channelTimeoutRunnable)
+    handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
+
+    channelRequested = true
+
+    val accepted = try {
+      currentSession.requestPostMessageChannel(
+        Uri.parse(sourceOrigin),
+        Uri.parse(targetOrigin),
+        Bundle()
+      )
+    } catch (error: Exception) {
+      emitChannelError(
+        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+        error.message ?: "The browser rejected the PostMessage channel request.",
+        error
+      )
+      return
+    }
+
+    if (!accepted) {
+      emitChannelError(
+        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+        "The browser rejected the PostMessage channel request while reconnecting. " +
+          "Ensure androidx.browser.customtabs.PostMessageService is declared and the browser " +
+          "supports TWA PostMessage (Chrome 115+).",
+        null
+      )
+      return
+    }
+
+    Log.i(TAG, "Re-requested PostMessage channel: source=$sourceOrigin target=$targetOrigin")
+  }
+
   private fun maybeRequestPostMessageChannel() {
     if (
       !launchSettled ||
@@ -947,6 +1190,16 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       return
     }
 
+    if (!canLaunchFromActivity()) {
+      failLaunch(
+        "ERR_TWA_NO_ACTIVITY",
+        "The Activity that requested the launch is no longer available.",
+        null,
+        fallbackEligible = false
+      )
+      return
+    }
+
     try {
       val builder = TrustedWebActivityIntentBuilder(uri).setDisplayMode(displayMode)
       if (additionalTrustedOrigins.isNotEmpty()) {
@@ -957,18 +1210,36 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       val intent = builder.build(currentSession)
       // Route the launch to the verified provider instead of the system default.
       intent.intent.setPackage(providerPackage)
+
+      timeline.mark("dispatch")
+      Log.i(
+        TAG,
+        "Dispatching the TWA intent: provider=$providerPackage, url=$uri, " +
+          "splash=${splashParams != null}, timeline=${timeline.summary()}"
+      )
       intent.launchTrustedWebActivity(activity)
 
       launchSettled = true
       handler.removeCallbacks(launchTimeoutRunnable)
       handler.removeCallbacks(splashTimeoutRunnable)
       handler.removeCallbacks(connectTimeoutRunnable)
+
+      // The system accepted the intent. That is not proof the page loaded, and
+      // it is certainly not proof the page rendered: those arrive (or do not)
+      // as separate navigation callbacks.
+      Log.i(
+        TAG,
+        "TWA intent accepted by the system after ${timeline.elapsedMs()}ms. " +
+          "Waiting for browser navigation callbacks."
+      )
       callback?.onLaunched()
 
       if (isPostMessageEnabled()) {
         handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
       }
+      handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
     } catch (error: Exception) {
+      Log.e(TAG, "The TWA intent could not be launched.", error)
       failLaunch(
         "ERR_TWA_LAUNCH_FAILED",
         error.message ?: "The Trusted Web Activity could not be launched.",
@@ -977,6 +1248,14 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       )
     }
   }
+
+  /**
+   * A finishing or destroyed Activity cannot host a new one. Falling back would
+   * fail the same way, so a dead Activity is a configuration failure, not a
+   * browser problem.
+   */
+  private fun canLaunchFromActivity(): Boolean =
+    !activity.isFinishing && !activity.isDestroyed
 
   private fun isPostMessageEnabled(): Boolean =
     postMessageSourceOrigin != null && postMessageTargetOrigin != null
@@ -1018,9 +1297,12 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     handler.removeCallbacks(splashTimeoutRunnable)
     handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(channelTimeoutRunnable)
+    handler.removeCallbacks(firstNavigationTimeoutRunnable)
     cancelAllLaunchValidationTimeouts()
     unbind()
     session = null
+
+    Log.w(TAG, "Launch failed: $code: $message (timeline=${timeline.summary()})", cause)
 
     // Keep the callback alive: PostMessage validation results may still be
     // delivered after the launch itself has failed, and they must reach JS.
@@ -1031,7 +1313,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     val currentConnection = connection ?: return
     connection = null
     try {
-      activity.unbindService(currentConnection)
+      appContext.unbindService(currentConnection)
     } catch (_: IllegalArgumentException) {
       // The service was already unbound.
     }
@@ -1059,5 +1341,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     // The splash screen is optional; never let it block an otherwise verified
     // launch.
     const val SPLASH_TIMEOUT_MS = 10_000L
+
+    // Diagnostic only: report that the browser never reported a navigation.
+    const val FIRST_NAVIGATION_TIMEOUT_MS = 12_000L
   }
 }

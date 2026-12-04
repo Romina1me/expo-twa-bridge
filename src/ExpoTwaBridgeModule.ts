@@ -13,6 +13,7 @@ import type {
   TwaLaunchOptions,
   TwaLaunchResult,
   TwaMessageEvent,
+  TwaNavigationEvent,
 } from './ExpoTwaBridge.types';
 
 type ExpoTwaBridgeModuleEvents = {
@@ -20,6 +21,8 @@ type ExpoTwaBridgeModuleEvents = {
   onChannelReady(): void;
   onChannelError(event: TwaChannelErrorEvent): void;
   onChannelClosed(): void;
+  onNavigationEvent(event: TwaNavigationEvent): void;
+  onServiceDisconnected(): void;
 };
 
 declare class ExpoTwaBridgeNativeModule extends NativeModule<ExpoTwaBridgeModuleEvents> {
@@ -33,6 +36,7 @@ declare class ExpoTwaBridgeNativeModule extends NativeModule<ExpoTwaBridgeModule
       postMessage: {
         sourceOrigin: string | null;
         targetOrigin: string | null;
+        autoReconnect: boolean;
       } | null;
       splashScreen: {
         image: string | null;
@@ -103,6 +107,10 @@ export const ExpoTwaBridge = {
    * fallback has no PostMessage channel; `onChannelError` reports
    * `ERR_TWA_POSTMESSAGE_UNAVAILABLE` when PostMessage was requested.
    *
+   * With `postMessage.autoReconnect` enabled the channel is re-established
+   * after the page commits a new document, so PostMessage keeps working across
+   * same-tab navigations without another `launch()` call.
+   *
    * @throws {TwaLaunchError} in `strict` mode with
    * `ERR_TWA_VERIFICATION_FAILED` / `ERR_TWA_VERIFICATION_TIMEOUT` when the
    * website does not publish a valid `.well-known/assetlinks.json`.
@@ -124,6 +132,7 @@ export const ExpoTwaBridge = {
           : {
               sourceOrigin: postMessage.sourceOrigin ?? null,
               targetOrigin: postMessage.targetOrigin ?? null,
+              autoReconnect: postMessage.autoReconnect ?? false,
             };
       const splashScreenOptions =
         splashScreen === undefined
@@ -218,6 +227,35 @@ export const ExpoTwaBridge = {
    */
   addChannelClosedListener(listener: () => void): EventSubscription {
     return ExpoTwaBridgeModule.addListener('onChannelClosed', listener);
+  },
+
+  /**
+   * Called with the browser's navigation signals for the launched page.
+   *
+   * This is the only post-launch signal available, and it reports loading
+   * state, not rendering. Android cannot tell whether the web content actually
+   * painted, so a missing `finished` signal is the useful diagnostic: the
+   * browser never completed the navigation, which is what an empty TWA window
+   * looks like from the app side.
+   *
+   * `first-navigation-timeout` is emitted by this module when no signal arrived
+   * at all. It never changes the `launch()` result.
+   */
+  addNavigationEventListener(
+    listener: (event: TwaNavigationEvent) => void
+  ): EventSubscription {
+    return ExpoTwaBridgeModule.addListener('onNavigationEvent', listener);
+  },
+
+  /**
+   * Called when the browser's Custom Tabs service disconnects after a launch
+   * settled, for example when the browser process is reclaimed.
+   *
+   * The TWA shows whatever the browser had already rendered. Relaunching is the
+   * only recovery.
+   */
+  addServiceDisconnectedListener(listener: () => void): EventSubscription {
+    return ExpoTwaBridgeModule.addListener('onServiceDisconnected', listener);
   },
 };
 

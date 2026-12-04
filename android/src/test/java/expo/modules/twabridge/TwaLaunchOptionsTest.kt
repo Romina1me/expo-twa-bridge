@@ -62,4 +62,35 @@ class TwaLaunchOptionsTest {
     assertNull(options.splashScreen?.image)
     assertEquals("#0B7285", options.splashScreen?.backgroundColor)
   }
+
+  @Test
+  fun `postMessage autoReconnect converts when present`() {
+    val options = recordFromMap<TwaLaunchOptionsRecord>(
+      mapOf(
+        "postMessage" to mapOf(
+          "sourceOrigin" to "https://example.com",
+          "targetOrigin" to null,
+          "autoReconnect" to true
+        )
+      ),
+      FakeConverterContext
+    )
+
+    assertEquals(true, options.postMessage?.autoReconnect)
+  }
+
+  @Test
+  fun `postMessage autoReconnect defaults to false`() {
+    val options = recordFromMap<TwaLaunchOptionsRecord>(
+      mapOf(
+        "postMessage" to mapOf(
+          "sourceOrigin" to "https://example.com",
+          "targetOrigin" to null
+        )
+      ),
+      FakeConverterContext
+    )
+
+    assertEquals(false, options.postMessage?.autoReconnect)
+  }
 }

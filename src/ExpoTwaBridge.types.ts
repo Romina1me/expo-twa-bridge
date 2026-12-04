@@ -52,6 +52,23 @@ export type TwaPostMessageOptions = {
    * `sourceOrigin`.
    */
   targetOrigin?: string;
+  /**
+   * Re-establishes the PostMessage channel after the page navigates to a new
+   * document, without relaunching the Trusted Web Activity.
+   *
+   * The browser tears the channel down whenever the page commits a
+   * cross-document navigation, so the page receives a new `MessagePort`
+   * afterwards. With `autoReconnect` enabled the module reports
+   * `onChannelClosed` and then requests a new channel, which fires
+   * `onChannelReady` again once the new port is delivered.
+   *
+   * Same-document navigations (`history.pushState`, in-page routes) keep the
+   * existing channel and are not affected.
+   *
+   * Defaults to `false`: the channel is created once per launch and the app
+   * has to relaunch after a navigation closes it.
+   */
+  autoReconnect?: boolean;
 };
 
 export type TwaSplashScreenOptions = {
@@ -171,6 +188,40 @@ export type TwaMessageEvent = {
    * Raw string sent by the web page through its MessagePort.
    */
   data: string;
+};
+
+/**
+ * A loading signal reported by the browser, or a diagnostic emitted by this
+ * module.
+ *
+ * These describe the browser's navigation state. They do **not** describe
+ * rendering: Android exposes no API that reports whether the web content
+ * actually painted, so `finished` means the browser finished the navigation,
+ * not that the page is visible or correct.
+ *
+ * - `started`: the browser started loading the page.
+ * - `finished`: the browser finished loading the page. The closest available
+ *   signal to "the page loaded", and the one most likely missing when a TWA
+ *   shows an empty screen.
+ * - `failed`: the browser could not load the page.
+ * - `aborted`: loading was stopped, for example by tapping a link or reloading.
+ * - `tab-shown` / `tab-hidden`: the tab became visible or hidden.
+ * - `first-navigation-timeout`: emitted by this module when no navigation
+ *   signal arrived in time. Android cannot distinguish a slow page from one
+ *   that will never paint, so this is a diagnostic and never changes the launch
+ *   result.
+ */
+export type TwaNavigationSignal =
+  | 'started'
+  | 'finished'
+  | 'failed'
+  | 'aborted'
+  | 'tab-shown'
+  | 'tab-hidden'
+  | 'first-navigation-timeout';
+
+export type TwaNavigationEvent = {
+  signal: TwaNavigationSignal;
 };
 
 export type TwaChannelErrorEvent = {
