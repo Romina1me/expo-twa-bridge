@@ -59,6 +59,14 @@ export const ExpoTwaBridge = {
   addChannelClosedListener(_listener: () => void) {
     return { remove() {} };
   },
+
+  addNavigationEventListener(_listener: () => void) {
+    return { remove() {} };
+  },
+
+  addServiceDisconnectedListener(_listener: () => void) {
+    return { remove() {} };
+  },
 };
 
 export default ExpoTwaBridge;

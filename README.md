@@ -107,7 +107,7 @@ try {
 | `browserPackage` | `string` | system default | Never swapped for another browser. |
 | `additionalTrustedOrigins` | `string[]` | `[]` | Origins, not URLs. No path, query, or fragment. |
 | `splashScreen` | `object` | none | `{ image?, backgroundColor? }`. |
-| `postMessage` | `object` | none | `{ sourceOrigin?, targetOrigin? }`. |
+| `postMessage` | `object` | none | `{ sourceOrigin?, targetOrigin?, autoReconnect? }`. |
 
 `displayMode` maps to the AndroidX TWA display modes: `immersive` uses
 `ImmersiveMode`, `default` uses `DefaultMode`. The WebView fallback applies the
@@ -247,6 +247,44 @@ ready, and whenever the WebView fallback opened the URL.
 the configured `sourceOrigin` / `targetOrigin` pair is supported, and both
 default to the URL origin.
 
+### Reconnecting after navigation
+
+The browser owns the `MessagePort` and tears it down whenever the page commits a
+cross-document navigation. The page then needs a new port, so the channel has to
+be requested again.
+
+Set `autoReconnect` to keep the channel alive across those navigations without
+relaunching:
+
+```ts
+await ExpoTwaBridge.launch({
+  url: 'https://example.com',
+  postMessage: { autoReconnect: true },
+});
+```
+
+With `autoReconnect` enabled the module reports `onChannelClosed` and then
+requests a new channel for the document that finished loading. When the new port
+is delivered, `onChannelReady` fires again, so the page must handle the
+handshake more than once:
+
+```js
+window.addEventListener('message', (event) => {
+  const port = event.ports[0];
+  if (!port) return;
+
+  port.onmessage = handleAppMessage;
+  port.postMessage(JSON.stringify({ type: 'READY' }));
+});
+```
+
+Same-document navigations — `history.pushState`, in-page routes, hash changes —
+keep the existing channel and do not trigger a reconnect.
+
+Without `autoReconnect` (the default) the channel is created once per launch and
+stays closed after a navigation; relaunch to get a new one. A channel that failed
+terminally is never retried automatically.
+
 ### Listeners
 
 Each listener returns an `EventSubscription` with a `remove()` method.
@@ -273,6 +311,34 @@ subscriptions.forEach((subscription) => subscription.remove());
 
 You can also poll with `isPostMessageReady()`, which resolves to `true` when the
 channel is open.
+
+### Post-launch diagnostics
+
+`launch()` resolves as soon as the system accepts the TWA intent. That is not
+proof the page loaded, and there is no API that reports whether it rendered, so
+the module exposes the browser's navigation signals separately:
+
+```ts
+const subscriptions = [
+  ExpoTwaBridge.addNavigationEventListener(({ signal }) => {
+    // 'started' | 'finished' | 'failed' | 'aborted'
+    // 'tab-shown' | 'tab-hidden' | 'first-navigation-timeout'
+    console.log('navigation:', signal);
+  }),
+  ExpoTwaBridge.addServiceDisconnectedListener(() => {
+    // The browser process was reclaimed; relaunch to recover.
+  }),
+];
+```
+
+`finished` means the browser finished the navigation. It is **not** a rendering
+signal: Android cannot tell whether the web content actually painted, so this
+module never claims that a page is visible.
+
+A TWA that opens onto an empty screen usually reports no navigation at all. When
+no signal arrives within 12 seconds the module emits `first-navigation-timeout`,
+which is the useful signal for that failure mode. It is a diagnostic only and
+never changes the `launch()` result.
 
 ### Page side
 
@@ -368,6 +434,7 @@ Failures throw `TwaLaunchError` with a `code`.
 | `ERR_TWA_VERIFICATION_UNAVAILABLE` | `strict`: the browser rejected the verification request. |
 | `ERR_TWA_VERIFICATION_TIMEOUT` | `strict`: verification did not finish in time. |
 | `ERR_TWA_LAUNCH_FAILED` | Session setup or the launch itself failed. |
+| `ERR_TWA_LAUNCH_CANCELLED` | A launch was still in flight when another launch started or the module was destroyed. The earlier `launch()` rejects with this instead of never settling. |
 | `ERR_TWA_POSTMESSAGE_INVALID_ORIGIN` | A PostMessage origin is invalid. |
 | `ERR_TWA_POSTMESSAGE_VERIFICATION_FAILED` | The `use_as_origin` check failed. |
 | `ERR_TWA_POSTMESSAGE_UNAVAILABLE` | Browser rejected the channel, or the surface has none. |
@@ -381,6 +448,54 @@ Failures throw `TwaLaunchError` with a `code`.
 If a TWA opens with browser UI instead of fullscreen, verification is failing.
 Switching to `verification: 'strict'` turns that into an error, which is the
 quickest way to see it while debugging.
+
+### Physical-device checklist
+
+The TWA is rendered by the browser, so these have to be run on hardware. Run the
+list on each Android version you support (13, 14, 15, 16), and on at least one
+device from a memory-aggressive OEM (for example Samsung) as well as a Pixel.
+
+Install the app, then for each row launch from a cold start (force-stop the app
+**and** the browser first) and from a warm start:
+
+| Scenario | Expected |
+| --- | --- |
+| Chrome installed and set as the default browser | `mode: 'twa'`; `started` then `finished` in the navigation listener |
+| Several browsers installed, no default set | A TWA-capable provider is chosen; `resolvedProvider` names it |
+| Default browser does not support TWAs | `custom-tabs` (default) or `webview`, never a silent no-op |
+| Chrome disabled or uninstalled | Rejects with `ERR_TWA_NO_BROWSER` / `ERR_TWA_CUSTOM_TABS_UNAVAILABLE` |
+| Airplane mode, then launch | The browser shows its own offline page; no crash and no pending `launch()` |
+| Launch, background the app, resume | The page is intact; no `ERR_TWA_LAUNCH_CANCELLED` unless you launched again |
+| Tap launch twice quickly | The first call rejects with `ERR_TWA_LAUNCH_CANCELLED`; the second opens |
+| Rotate the device, or change dark mode, during launch | The launch completes; no crash |
+| Relaunch 10 times in a row | No escalation: every call settles, none hangs |
+| PostMessage enabled, `autoReconnect` off | `onChannelReady`, then `onChannelClosed` after a cross-document navigation |
+| PostMessage enabled, `autoReconnect` on | `onChannelClosed` then a second `onChannelReady` after navigation |
+| Force-stop Chrome while the TWA is foregrounded | `onServiceDisconnected` fires; the page state is whatever Chrome left |
+
+Watch the module's own log for what the app side observed:
+
+```sh
+adb logcat -s ExpoTwaBridge
+```
+
+The first line of every launch names the provider, its version, the surface, and
+the decision. Each launch then logs a timeline, for example
+`connected=120ms, warmup=8ms, session=15ms, dispatch=41ms, started=780ms,
+finished=1640ms`.
+
+Interpret a blank TWA like this:
+
+1. `Dispatching the TWA intent` present, no `started` — the browser never began
+   loading. Check `providerVersion` and the browser's own logs
+   (`adb logcat | grep -iE "trustedwebactivity|customtabs"`).
+2. `started` present, `finished` missing — the page is still loading or the load
+   stalled. The network/CDN side is the usual cause.
+3. `finished` present but the screen is empty — the browser completed the
+   navigation and painted nothing. This is a browser or web-app rendering issue;
+   Android exposes nothing that can detect it, and this module does not claim to.
+
+### Checking Digital Asset Links
 
 1. Fetch the file the way the device would:
    `curl https://example.com/.well-known/assetlinks.json`
@@ -405,7 +520,10 @@ Common causes:
 - PostMessage is one `sourceOrigin` / `targetOrigin` pair.
   `additionalTrustedOrigins` does not add channels.
 - The channel is created once per launch, after the first navigation finishes.
-  There is no automatic reconnection, so relaunch after a service disconnect.
+  By default there is no automatic reconnection, so relaunch after a service
+  disconnect. `postMessage: { autoReconnect: true }` re-establishes the channel
+  after cross-document navigations; it does not recover a channel that failed
+  verification or a browser service that disconnected.
 - Messages sent before `onChannelReady` are rejected, not queued.
 - The WebView fallback has no PostMessage channel and is never reported as
   verified. It is only used for browser, session, and launch problems.
@@ -413,6 +531,17 @@ Common causes:
   yourself, the way the examples above do.
 - `permissive` does not make Chrome trust the origin. Use `strict` when a
   verified fullscreen TWA is required.
+- `launch()` resolving means the system accepted the TWA intent. It does not
+  mean the page loaded, and nothing on Android reliably reports that the page
+  rendered. Use `addNavigationEventListener` to observe loading.
+- Android cannot detect a page that loads but paints nothing, and neither can
+  this module. If the browser reports no navigation at all, that is reported as
+  `first-navigation-timeout`; a slow page and a blank page look identical.
+- Browsers render the page, so browser regressions affect the TWA independently
+  of this module. Check `providerVersion` in the `ExpoTwaBridge` logs before
+  attributing an empty TWA to the app.
+- A single launch is active at a time. Starting a second launch rejects the
+  in-flight one with `ERR_TWA_LAUNCH_CANCELLED`; it is never left pending.
 
 ## License
 

@@ -187,16 +187,25 @@ internal object TwaProviderResolver {
     )
   }
 
+  /**
+   * Queries the Custom Tabs services declared by [packageName].
+   *
+   * `GET_RESOLVED_FILTER` is required: without it the returned [ResolveInfo]
+   * has a null `filter`, so the TWA category check below could never match and
+   * a TWA-capable explicit `browserPackage` would be reported as a browser that
+   * cannot host a TWA.
+   */
   private fun queryCustomTabsServices(
     packageManager: PackageManager,
     packageName: String
   ): List<android.content.pm.ResolveInfo> {
     val intent = Intent(CUSTOM_TABS_SERVICE_ACTION).setPackage(packageName)
+    val flags = PackageManager.GET_RESOLVED_FILTER
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+      packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(flags.toLong()))
     } else {
       @Suppress("DEPRECATION")
-      packageManager.queryIntentServices(intent, 0)
+      packageManager.queryIntentServices(intent, flags)
     }
   }
 }

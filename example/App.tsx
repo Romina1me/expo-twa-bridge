@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Button,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Switch,
@@ -11,6 +10,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import {
+  SafeAreaProvider,
+  SafeAreaView,
+} from 'react-native-safe-area-context';
 
 import { ExpoTwaBridge, TwaLaunchError } from 'expo-twa-bridge';
 import type { TwaFallbackMode, TwaLaunchMode } from 'expo-twa-bridge';
@@ -56,7 +59,8 @@ export default function App() {
             ? PREVIEW_WEBVIEW_BROWSER_PACKAGE
             : browserPackage.trim() || undefined,
         splashScreen: {
-          backgroundColor: '#0B7285',
+          image: require('./assets/apple.png'),
+          backgroundColor: '#FFFFFF',
         },
       });
       setLaunchMode(result.mode);
@@ -68,102 +72,105 @@ export default function App() {
   }
 
   return (
-    <SafeAreaView style={styles.container}>
-      <ScrollView contentContainerStyle={styles.content}>
-        <Text style={styles.title}>Trusted Web Activity</Text>
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
+        <ScrollView contentContainerStyle={styles.content}>
+          <Text style={styles.title}>Trusted Web Activity</Text>
 
-        <TextInput
-          style={styles.input}
-          value={url}
-          onChangeText={setUrl}
-          autoCapitalize="none"
-          autoCorrect={false}
-          keyboardType="url"
-          editable={!isLaunching}
-          placeholder="https://example.com"
-        />
-
-        <View style={styles.row}>
-          <Text style={styles.rowLabel}>Immersive (hide system bars)</Text>
-          <Switch
-            value={immersive}
-            onValueChange={setImmersive}
-            disabled={isLaunching}
+          <TextInput
+            style={styles.input}
+            value={url}
+            onChangeText={setUrl}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+            editable={!isLaunching}
+            placeholder="https://example.com"
           />
-        </View>
 
-        <View style={styles.fallbackGroup}>
-          <Text style={styles.rowLabel}>Fallback when a TWA cannot launch</Text>
-          <View style={styles.fallbackOptions}>
-            {FALLBACK_MODES.map((mode) => (
-              <Pressable
-                key={mode}
-                accessibilityRole="button"
-                accessibilityState={{ selected: fallback === mode }}
-                disabled={isLaunching}
-                onPress={() => setFallback(mode)}
-                style={[
-                  styles.fallbackOption,
-                  fallback === mode && styles.fallbackOptionSelected,
-                ]}
-              >
-                <Text
+          <View style={styles.row}>
+            <Text style={styles.rowLabel}>Immersive (hide system bars)</Text>
+            <Switch
+              value={immersive}
+              onValueChange={setImmersive}
+              disabled={isLaunching}
+            />
+          </View>
+
+          <View style={styles.fallbackGroup}>
+            <Text style={styles.rowLabel}>Fallback when a TWA cannot launch</Text>
+            <View style={styles.fallbackOptions}>
+              {FALLBACK_MODES.map((mode) => (
+                <Pressable
+                  key={mode}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: fallback === mode }}
+                  disabled={isLaunching}
+                  onPress={() => setFallback(mode)}
                   style={[
-                    styles.fallbackOptionText,
-                    fallback === mode && styles.fallbackOptionTextSelected,
+                    styles.fallbackOption,
+                    fallback === mode && styles.fallbackOptionSelected,
                   ]}
                 >
-                  {FALLBACK_LABELS[mode]}
-                </Text>
-              </Pressable>
-            ))}
+                  <Text
+                    style={[
+                      styles.fallbackOptionText,
+                      fallback === mode && styles.fallbackOptionTextSelected,
+                    ]}
+                  >
+                    {FALLBACK_LABELS[mode]}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            {fallback === 'webview' ? (
+              <Text style={styles.hint}>
+                Preview mode: an unavailable browser package is passed so the
+                fullscreen WebView fallback opens.
+              </Text>
+            ) : null}
           </View>
-          {fallback === 'webview' ? (
-            <Text style={styles.hint}>
-              Preview mode: an unavailable browser package is passed so the
-              fullscreen WebView fallback opens.
+
+          <TextInput
+            style={styles.input}
+            value={browserPackage}
+            onChangeText={setBrowserPackage}
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!isLaunching}
+            placeholder="Browser package, e.g. com.android.chrome"
+          />
+
+          {isLaunching ? (
+            <View style={styles.loading}>
+              <ActivityIndicator />
+              <Text style={styles.loadingText}>
+                Opening{' '}
+                {fallback === 'webview' ? 'WebView' : 'Trusted Web Activity'}…
+              </Text>
+            </View>
+          ) : (
+            <Button
+              title={fallback === 'webview' ? 'Open WebView' : 'Open TWA'}
+              onPress={handleLaunch}
+              disabled={url.trim().length === 0}
+            />
+          )}
+
+          {error ? <Text style={styles.error}>{error}</Text> : null}
+          {launchMode ? (
+            <Text style={styles.status}>
+              Opened in:{' '}
+              {launchMode === 'twa'
+                ? 'Trusted Web Activity'
+                : launchMode === 'custom-tabs'
+                  ? 'Custom Tab'
+                  : 'WebView fallback'}
             </Text>
           ) : null}
-        </View>
-
-        <TextInput
-          style={styles.input}
-          value={browserPackage}
-          onChangeText={setBrowserPackage}
-          autoCapitalize="none"
-          autoCorrect={false}
-          editable={!isLaunching}
-          placeholder="Browser package, e.g. com.android.chrome"
-        />
-
-        {isLaunching ? (
-          <View style={styles.loading}>
-            <ActivityIndicator />
-            <Text style={styles.loadingText}>
-              Opening {fallback === 'webview' ? 'WebView' : 'Trusted Web Activity'}…
-            </Text>
-          </View>
-        ) : (
-          <Button
-            title={fallback === 'webview' ? 'Open WebView' : 'Open TWA'}
-            onPress={handleLaunch}
-            disabled={url.trim().length === 0}
-          />
-        )}
-
-        {error ? <Text style={styles.error}>{error}</Text> : null}
-        {launchMode ? (
-          <Text style={styles.status}>
-            Opened in:{' '}
-            {launchMode === 'twa'
-              ? 'Trusted Web Activity'
-              : launchMode === 'custom-tabs'
-                ? 'Custom Tab'
-                : 'WebView fallback'}
-          </Text>
-        ) : null}
-      </ScrollView>
-    </SafeAreaView>
+        </ScrollView>
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 

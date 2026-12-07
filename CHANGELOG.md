@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.3 (2026-12-07)
+
+- Add `postMessage.autoReconnect`. When enabled, the PostMessage channel is
+  re-established after the page commits a cross-document navigation instead of
+  staying closed until the next `launch()`. The module emits `onChannelClosed`
+  and then requests a new channel for the new document, so `onChannelReady`
+  fires again with the new `MessagePort`. It defaults to `false`, keeping the
+  previous single-channel-per-launch behavior, and never retries a channel that
+  failed verification or a disconnected browser service.
+- Bind the Custom Tabs service with `bindCustomTabsServicePreservePriority`
+  instead of `bindCustomTabsService`. The latter sets `BIND_WAIVE_PRIORITY`,
+  telling the OS the binding does not keep the browser process important, so on
+  memory-aggressive devices the browser could be reclaimed between the bind and
+  the intent dispatch and the TWA opened onto an empty window. This is the same
+  binding android-browser-helper's own `TwaLauncher` uses.
+- Bind and unbind through the Application context rather than the Activity, so
+  the service connection survives Activity recreation and cannot leak.
+- Reject a launch that is superseded instead of abandoning it. `destroy()` used
+  to drop the in-flight Promise, so a second tap left the first `await` pending
+  forever. Such launches now reject with `ERR_TWA_LAUNCH_CANCELLED`.
+- Report the browser's navigation events. `onNavigationEvent` was only observed
+  for `NAVIGATION_FINISHED`; `started`, `failed` and `aborted` are now reported
+  through the new `addNavigationEventListener`, and a missing navigation is
+  reported as `first-navigation-timeout` after 12 seconds. These describe
+  loading state only — Android cannot report whether the page rendered.
+- Add `addServiceDisconnectedListener` and require the Activity to still be
+  usable before dispatching, so a launch from a finishing Activity rejects with
+  `ERR_TWA_NO_ACTIVITY` instead of throwing.
+- Query Custom Tabs services with `GET_RESOLVED_FILTER`. Without it the returned
+  `ResolveInfo.filter` is null, so the TWA category check could never match and
+  an explicitly pinned TWA browser was reported as unable to host a TWA.
+- Log the resolved provider's version, the connection, session creation, intent
+  dispatch and each navigation stage under the `ExpoTwaBridge` tag, with a
+  per-launch timeline.
+- Request `warmup()` before creating the session and validating relationships,
+  which is the order the Custom Tabs PostMessage contract requires.
+
 ## 0.1.2 (2026-11-28)
 
 - Fix intermittent launch failures where tapping the launch button did nothing.
