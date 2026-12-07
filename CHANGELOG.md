@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-07)
 
 - Add `postMessage.autoReconnect`. When enabled, the PostMessage channel is
   re-established after the page commits a cross-document navigation instead of
