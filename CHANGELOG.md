@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.4 (2026-12-10)
+
+- Recover the PostMessage channel when Android reconnects the Custom Tabs
+  service after a post-launch disconnect. The module creates a fresh session,
+  re-validates `use_as_origin`, and emits `onChannelReady` again once the new
+  port is delivered, instead of leaving the running TWA without a native
+  channel. Callbacks from the dead session are ignored, and a terminal channel
+  failure is still never retried.
+
 ## 0.1.3 (2026-12-07)
 
 - Add `postMessage.autoReconnect`. When enabled, the PostMessage channel is
