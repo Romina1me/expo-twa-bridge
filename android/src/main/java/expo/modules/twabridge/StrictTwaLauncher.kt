@@ -1,25 +1,23 @@
 package expo.modules.twabridge
 
 import android.app.Activity
-import android.content.ComponentName
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import androidx.browser.customtabs.CustomTabsCallback
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.browser.customtabs.CustomTabsService
-import androidx.browser.customtabs.CustomTabsServiceConnection
 import androidx.browser.customtabs.CustomTabsSession
 import androidx.browser.trusted.TrustedWebActivityDisplayMode
 import androidx.browser.trusted.TrustedWebActivityIntentBuilder
 
 /**
- * Single owner of the CustomTabsClient/CustomTabsSession used for both the TWA
- * launch, the Custom Tabs fallback launch and the optional PostMessage
- * channel.
+ * Orchestrates a TWA or Custom Tabs launch: verifies the requested origins,
+ * prepares the optional splash screen, dispatches the intent and reports launch
+ * and navigation events. Browser binding and PostMessage state live in
+ * [TwaBrowserConnection] and [TwaPostMessageChannel] respectively.
  *
  * TWA launches only happen after `handle_all_urls` Digital Asset Links
  * verification succeeds for every requested origin. The Custom Tabs fallback
@@ -55,16 +53,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   private val handler = Handler(Looper.getMainLooper())
 
-  /**
-   * The Custom Tabs service is bound through the Application context, not the
-   * Activity: the connection has to outlive Activity recreation, and unbinding
-   * through a destroyed Activity leaks the service connection.
-   */
-  private val appContext = activity.applicationContext
-
-  private var connection: CustomTabsServiceConnection? = null
-  private var session: CustomTabsSession? = null
-
   private var providerPackage: String? = null
   private var uri: Uri? = null
   private var displayMode: TrustedWebActivityDisplayMode? = null
@@ -75,40 +63,124 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var splashResolved = false
   private var splashParams: Bundle? = null
 
-  private var postMessageSourceOrigin: String? = null
-  private var postMessageTargetOrigin: String? = null
-  private var postMessageAutoReconnect = false
-  private var postMessageValidationComplete = false
-  private var postMessageValidated = false
-  private var navigationFinished = false
-  private var channelRequested = false
-  private var channelReady = false
-  private var channelErrorEmitted = false
-  private var channelClosedEmitted = false
-
-  /**
-   * Set when a service disconnect interrupts a channel that was already open,
-   * so the next `onServiceConnected` can rebuild the session instead of being
-   * discarded.
-   */
-  private var pendingServiceRecovery = false
-  private var sessionRecoveryInProgress = false
   private var destroyed = false
 
-  /**
-   * Monotonic id for the session callback. A disconnect bumps it so callbacks
-   * queued by the dead session cannot resurrect channel state for the next one.
-   */
-  private var sessionGeneration = 0
-
-  private var pendingLaunchOrigins: MutableSet<String> = mutableSetOf()
-  private var launchValidationAttempts: MutableMap<String, Int> = mutableMapOf()
-  private var launchValidationTimeouts: MutableMap<String, Runnable> = mutableMapOf()
   private var callback: Callback? = null
   private var launchSettled = false
   private var openWithoutSession = false
   private var timeline = LaunchTimeline()
   private var sawNavigationEvent = false
+
+  private val postMessageChannel: TwaPostMessageChannel = TwaPostMessageChannel(
+    handler = handler,
+    sessionProvider = { browserConnection.session },
+    callbackProvider = { callback },
+    launchSettledProvider = { launchSettled },
+    destroyedProvider = { destroyed }
+  )
+
+  private val launchVerification: TwaLaunchVerification = TwaLaunchVerification(
+    handler = handler,
+    sessionProvider = { session },
+    host = object : TwaLaunchVerification.Host {
+      override val isLaunchSettled: Boolean
+        get() = launchSettled
+
+      override fun onVerificationSatisfied() {
+        this@StrictTwaLauncher.onVerificationSatisfied()
+      }
+
+      override fun onVerificationFailed(code: String, message: String) {
+        failLaunch(code, message, null, fallbackEligible = false)
+      }
+    }
+  )
+
+  private val browserConnection: TwaBrowserConnection = TwaBrowserConnection(
+    appContext = activity.applicationContext,
+    handler = handler,
+    timelineProvider = { timeline },
+    host = object : TwaBrowserConnection.Host {
+      override val isLaunchSettled: Boolean
+        get() = launchSettled
+
+      override val isDestroyed: Boolean
+        get() = destroyed
+
+      override fun isSessionRecoveryInProgress(): Boolean =
+        postMessageChannel.isRecoveryInProgress()
+
+      override fun onServiceConnectedAfterLaunch(client: CustomTabsClient) {
+        handleServiceConnectedAfterLaunch(client)
+      }
+
+      override fun onServiceDisconnectedBeforeLaunch() {
+        if (openWithoutSession) {
+          openCustomTabWithoutSession()
+        } else {
+          failLaunch(
+            "ERR_TWA_NO_BROWSER",
+            "The browser disconnected before the launch completed.",
+            null,
+            fallbackEligible = true
+          )
+        }
+      }
+
+      override fun onServiceDisconnectedAfterLaunch() {
+        postMessageChannel.onServiceDisconnected()
+      }
+
+      override fun onConnectFailure(message: String, cause: Throwable?) {
+        failConnect(message, cause)
+      }
+
+      override fun onBindRejected() {
+        if (openWithoutSession) {
+          openCustomTabWithoutSession()
+        } else {
+          failLaunch(
+            "ERR_TWA_NO_BROWSER",
+            "Could not connect to the browser's Custom Tabs service.",
+            null,
+            fallbackEligible = true
+          )
+        }
+      }
+
+      override fun onSessionUnavailable(recovering: Boolean) {
+        handleSessionUnavailable(recovering)
+      }
+
+      override fun onRelationshipValidation(
+        relation: Int,
+        origin: String,
+        result: Boolean
+      ) {
+        when (relation) {
+          CustomTabsService.RELATION_HANDLE_ALL_URLS ->
+            launchVerification.onResult(origin, result, verificationMode)
+          CustomTabsService.RELATION_USE_AS_ORIGIN ->
+            postMessageChannel.onValidationResult(origin, result)
+        }
+      }
+
+      override fun onNavigationEvent(signal: NavigationSignal) {
+        handleNavigationEvent(signal)
+      }
+
+      override fun onMessageChannelReady() {
+        postMessageChannel.onMessageChannelReady()
+      }
+
+      override fun onPostMessage(data: String) {
+        postMessageChannel.onPostMessage(data)
+      }
+    }
+  )
+
+  private val session: CustomTabsSession?
+    get() = browserConnection.session
 
   private val launchTimeoutRunnable = Runnable {
     if (launchSettled) {
@@ -184,16 +256,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     openCustomTabWithoutSession()
   }
 
-  private val channelTimeoutRunnable = Runnable {
-    emitChannelError(
-      "ERR_TWA_POSTMESSAGE_TIMEOUT",
-      "The PostMessage channel was not ready within ${CHANNEL_TIMEOUT_MS / 1000} seconds. " +
-        "Check that the origin has the use_as_origin Digital Asset Links relation, the " +
-        "PostMessageService is declared, and Chrome 115+ is used.",
-      null
-    )
-  }
-
   /**
    * Diagnostics only. A TWA whose page never starts loading produces no
    * navigation callback at all, which is otherwise indistinguishable from a
@@ -214,82 +276,20 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     callback?.onNavigationEvent(NavigationSignal.FIRST_NAVIGATION_TIMEOUT)
   }
 
-  /**
-   * Builds the callback for one browser session. The generation lets a stale
-   * session's queued callbacks be ignored after a disconnect or a replaced
-   * session, so they cannot flip the channel state of the live one.
-   */
-  private fun createSessionCallback(generation: Int): CustomTabsCallback =
-    object : CustomTabsCallback() {
-      private fun isCurrent(): Boolean = generation == sessionGeneration
-
-      override fun onRelationshipValidationResult(
-        relation: Int,
-        requestedOrigin: Uri,
-        result: Boolean,
-        extras: Bundle?
-      ) {
-        if (!isCurrent()) return
-        val origin = originOf(requestedOrigin) ?: return
-
-        when (relation) {
-          CustomTabsService.RELATION_HANDLE_ALL_URLS -> handleLaunchValidation(origin, result)
-          CustomTabsService.RELATION_USE_AS_ORIGIN -> handlePostMessageValidation(origin, result)
-        }
-      }
-
-      override fun onNavigationEvent(navigationEvent: Int, extras: Bundle?) {
-        if (!isCurrent()) return
-        val signal = NavigationSignal.fromNavigationEvent(navigationEvent) ?: return
-
-        if (!sawNavigationEvent) {
-          sawNavigationEvent = true
-          handler.removeCallbacks(firstNavigationTimeoutRunnable)
-        }
-
-        timeline.mark(signal.value)
-        Log.i(TAG, "Navigation event: ${signal.value} (${timeline.summary()})")
-        callback?.onNavigationEvent(signal)
-
-        if (signal == NavigationSignal.FINISHED) {
-          navigationFinished = true
-          if (shouldReconnectChannel()) {
-            reconnectPostMessageChannel()
-          } else {
-            maybeRequestPostMessageChannel()
-          }
-        }
-      }
-
-      override fun onMessageChannelReady(extras: Bundle?) {
-        if (!isCurrent()) return
-        if (
-          !isPostMessageEnabled() ||
-          !channelRequested ||
-          channelReady ||
-          channelClosedEmitted ||
-          channelErrorEmitted
-        ) {
-          return
-        }
-
-        handler.removeCallbacks(channelTimeoutRunnable)
-        channelReady = true
-        sessionRecoveryInProgress = false
-        Log.i(TAG, "PostMessage channel ready.")
-        callback?.onChannelReady()
-      }
-
-      override fun onPostMessage(message: String, extras: Bundle?) {
-        if (!isCurrent()) return
-        if (!isPostMessageEnabled() || !channelReady || channelClosedEmitted) {
-          return
-        }
-
-        Log.i(TAG, "PostMessage received (${message.length} chars).")
-        callback?.onMessage(message)
-      }
+  private fun handleNavigationEvent(signal: NavigationSignal) {
+    if (!sawNavigationEvent) {
+      sawNavigationEvent = true
+      handler.removeCallbacks(firstNavigationTimeoutRunnable)
     }
+
+    timeline.mark(signal.value)
+    Log.i(TAG, "Navigation event: ${signal.value} (${timeline.summary()})")
+    callback?.onNavigationEvent(signal)
+
+    if (signal == NavigationSignal.FINISHED) {
+      postMessageChannel.onNavigationFinished()
+    }
+  }
 
   /**
    * Verified TWA launch: binds to [providerPackage], validates
@@ -331,23 +331,19 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       return
     }
 
-    pendingLaunchOrigins.add(mainOrigin)
-    pendingLaunchOrigins.addAll(additionalTrustedOrigins)
+    launchVerification.addOrigins(listOf(mainOrigin) + additionalTrustedOrigins)
 
-    connect(providerPackage) { newSession ->
+    browserConnection.connect(providerPackage) { newSession ->
       prepareSplashScreen(newSession)
 
       if (VerificationPolicy.requiresPreLaunchVerification(verificationMode)) {
-        for (origin in pendingLaunchOrigins.toList()) {
-          launchValidationAttempts[origin] = 1
-          submitLaunchValidation(origin, newSession)
-        }
-        submitPostMessageValidation(newSession)
+        launchVerification.submitAll(newSession, verificationMode)
+        postMessageChannel.submitValidation(newSession)
       } else {
         // Permissive: launch the real TWA intent without our pre-check gate.
         // Chrome still verifies the origin itself when it handles the intent,
         // and this launch is never reported as verified.
-        submitPostMessageValidation(newSession)
+        postMessageChannel.submitValidation(newSession)
         onVerificationSatisfied()
       }
     }
@@ -385,9 +381,9 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     openWithoutSession = true
     handler.postDelayed(connectTimeoutRunnable, CUSTOM_TABS_CONNECT_TIMEOUT_MS)
 
-    connect(providerPackage) { newSession ->
+    browserConnection.connect(providerPackage) { newSession ->
       handler.removeCallbacks(connectTimeoutRunnable)
-      submitPostMessageValidation(newSession)
+      postMessageChannel.submitValidation(newSession)
       openCustomTab(newSession, uri)
     }
   }
@@ -397,15 +393,9 @@ internal class StrictTwaLauncher(private val activity: Activity) {
    *
    * Returns the browser result code, or null when the channel is not ready.
    */
-  fun postMessage(message: String): Int? {
-    if (!channelReady || channelClosedEmitted) {
-      return null
-    }
-    val currentSession = session ?: return null
-    return currentSession.postMessage(message, null)
-  }
+  fun postMessage(message: String): Int? = postMessageChannel.postMessage(message)
 
-  fun isPostMessageReady(): Boolean = channelReady && !channelClosedEmitted
+  fun isPostMessageReady(): Boolean = postMessageChannel.isReady()
 
   /**
    * Releases the browser connection.
@@ -416,23 +406,19 @@ internal class StrictTwaLauncher(private val activity: Activity) {
    * the first one.
    */
   fun destroy() {
-    val wasChannelActive = isPostMessageEnabled() && (channelReady || channelRequested)
+    val wasChannelActive = postMessageChannel.destroy()
     val wasPending = !launchSettled
 
     destroyed = true
-    pendingServiceRecovery = false
-    sessionRecoveryInProgress = false
-    sessionGeneration += 1
+    browserConnection.invalidateSessionGeneration()
     launchSettled = true
     handler.removeCallbacks(launchTimeoutRunnable)
     handler.removeCallbacks(splashTimeoutRunnable)
     handler.removeCallbacks(connectTimeoutRunnable)
-    handler.removeCallbacks(channelTimeoutRunnable)
     handler.removeCallbacks(firstNavigationTimeoutRunnable)
-    cancelAllLaunchValidationTimeouts()
-    unbind()
-    session = null
-    channelReady = false
+    launchVerification.cancelAllTimeouts()
+    browserConnection.unbind()
+    browserConnection.clearSession()
 
     if (wasPending) {
       Log.i(TAG, "The launch was cancelled before it settled; rejecting it.")
@@ -446,7 +432,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
 
     if (wasChannelActive) {
-      emitChannelClosed()
+      postMessageChannel.emitChannelClosed()
     }
 
     callback = null
@@ -465,9 +451,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     handler.removeCallbacks(launchTimeoutRunnable)
     handler.removeCallbacks(splashTimeoutRunnable)
     handler.removeCallbacks(connectTimeoutRunnable)
-    handler.removeCallbacks(channelTimeoutRunnable)
     handler.removeCallbacks(firstNavigationTimeoutRunnable)
-    cancelAllLaunchValidationTimeouts()
+    launchVerification.reset()
 
     this.providerPackage = providerPackage
     this.uri = uri
@@ -478,158 +463,17 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     this.splashParams = null
     this.displayMode = null
     this.additionalTrustedOrigins = emptyList()
-    this.postMessageSourceOrigin = postMessageSourceOrigin
-    this.postMessageTargetOrigin = postMessageTargetOrigin
-    this.postMessageAutoReconnect = postMessageAutoReconnect
+    postMessageChannel.reset(
+      postMessageSourceOrigin,
+      postMessageTargetOrigin,
+      postMessageAutoReconnect
+    )
     this.callback = callback
-    this.pendingLaunchOrigins = mutableSetOf()
-    this.launchValidationAttempts = mutableMapOf()
-    this.launchValidationTimeouts = mutableMapOf()
     this.launchSettled = false
     this.openWithoutSession = false
-    this.navigationFinished = false
-    this.channelRequested = false
-    this.channelReady = false
-    this.channelErrorEmitted = false
-    this.channelClosedEmitted = false
-    this.postMessageValidationComplete = false
-    this.postMessageValidated = false
-    this.pendingServiceRecovery = false
-    this.sessionRecoveryInProgress = false
     this.destroyed = false
     this.timeline = LaunchTimeline()
     this.sawNavigationEvent = false
-  }
-
-  /**
-   * Binds the browser's Custom Tabs service and hands a ready session to
-   * [onSession]. Bind, warmup and session creation failures reject the launch
-   * as fallback-eligible browser problems.
-   *
-   * The binding deliberately preserves process priority. The browser is about
-   * to be launched, and `bindCustomTabsService` sets `BIND_WAIVE_PRIORITY`,
-   * which tells the OS this binding does not keep the browser process
-   * important. On memory-aggressive devices the browser can then be reclaimed
-   * between the bind and the intent dispatch, which shows up as a TWA window
-   * that opens and never paints. `bindCustomTabsServicePreservePriority` is the
-   * same call without that flag, and is what android-browser-helper's own
-   * `TwaLauncher` uses for exactly this reason.
-   */
-  private fun connect(providerPackage: String, onSession: (CustomTabsSession) -> Unit) {
-    val serviceConnection = object : CustomTabsServiceConnection() {
-      override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
-        timeline.mark("connected")
-        Log.i(
-          TAG,
-          "Custom Tabs service connected: component=${name.flattenToShortString()}, " +
-            "elapsed=${timeline.elapsedMs()}ms"
-        )
-
-        if (launchSettled) {
-          handleServiceConnectedAfterLaunch(client)
-          return
-        }
-
-        try {
-          // warmup() is only a performance hint and browsers are allowed to
-          // reject it, so a false result must not abort the launch. It is
-          // requested before the session and any validateRelationship call:
-          // Chrome requires warmup to have been called before validating a
-          // relationship, and validating too early is a plausible source of a
-          // spurious first cold-start negative.
-          val warmed = runCatching { client.warmup(0) }.getOrDefault(false)
-          timeline.mark("warmup")
-          Log.i(TAG, "Custom Tabs warmup requested: accepted=$warmed")
-          createSession(client, attempt = 1, onSession = onSession)
-        } catch (error: Exception) {
-          failConnect(
-            error.message ?: "The Trusted Web Activity could not be prepared.",
-            error
-          )
-        }
-      }
-
-      override fun onServiceDisconnected(name: ComponentName) {
-        Log.w(TAG, "Custom Tabs service disconnected: component=${name.flattenToShortString()}")
-        timeline.mark("disconnected")
-
-        // The dead session's queued callbacks must not touch the state of the
-        // session created after a reconnect.
-        sessionGeneration += 1
-
-        if (!launchSettled) {
-          if (openWithoutSession) {
-            openCustomTabWithoutSession()
-          } else {
-            failLaunch(
-              "ERR_TWA_NO_BROWSER",
-              "The browser disconnected before the launch completed.",
-              null,
-              fallbackEligible = true
-            )
-          }
-          return
-        }
-
-        val channelWasReady = channelReady
-        val recoveryWasInProgress = sessionRecoveryInProgress
-        session = null
-        channelReady = false
-        // A disconnect during recovery cancels that attempt. Its pending retry
-        // must not create a session on the dead client, but the intent is kept
-        // so the next reconnect can try again.
-        sessionRecoveryInProgress = false
-        callback?.onServiceDisconnected()
-        emitChannelClosed()
-
-        // Only an already-open channel (or a recovery that was interrupted
-        // before it became ready) is worth rebuilding: the initial request
-        // belongs to the launch path, and a terminal error must not be retried.
-        pendingServiceRecovery =
-          (channelWasReady || recoveryWasInProgress) && !channelErrorEmitted
-        if (pendingServiceRecovery) {
-          Log.i(
-            TAG,
-            "The PostMessage channel was interrupted by the disconnect; it will be " +
-              "restored if the Custom Tabs service reconnects."
-          )
-        }
-      }
-    }
-
-    connection = serviceConnection
-
-    val bound = try {
-      CustomTabsClient.bindCustomTabsServicePreservePriority(
-        appContext,
-        providerPackage,
-        serviceConnection
-      )
-    } catch (error: Exception) {
-      failConnect(
-        error.message ?: "Could not bind to the browser's Custom Tabs service.",
-        error
-      )
-      return
-    }
-
-    Log.i(
-      TAG,
-      "Bound to the $providerPackage Custom Tabs service: accepted=$bound (priority preserved)"
-    )
-
-    if (!bound) {
-      if (openWithoutSession) {
-        openCustomTabWithoutSession()
-      } else {
-        failLaunch(
-          "ERR_TWA_NO_BROWSER",
-          "Could not connect to the browser's Custom Tabs service.",
-          null,
-          fallbackEligible = true
-        )
-      }
-    }
   }
 
   /**
@@ -640,14 +484,12 @@ internal class StrictTwaLauncher(private val activity: Activity) {
    */
   private fun handleServiceConnectedAfterLaunch(client: CustomTabsClient) {
     when {
-      sessionRecoveryInProgress -> Log.i(
+      postMessageChannel.isRecoveryInProgress() -> Log.i(
         TAG,
         "The Custom Tabs service connected again while a channel recovery is in " +
           "progress; ignoring the duplicate callback."
       )
-      shouldRecoverSessionAfterDisconnect() -> {
-        pendingServiceRecovery = false
-        sessionRecoveryInProgress = true
+      postMessageChannel.shouldRecoverSessionAfterDisconnect() -> {
         recoverPostMessageSession(client)
       }
       // A reconnect while a live session already exists is a duplicate
@@ -659,157 +501,40 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       )
       else -> {
         Log.i(TAG, "The service connected after the launch settled; unbinding.")
-        unbind()
+        browserConnection.unbind()
       }
     }
   }
 
-  private fun shouldRecoverSessionAfterDisconnect(): Boolean =
-    PostMessageServiceRecoveryPolicy.shouldRecover(
-      PostMessageServiceRecoveryState(
-        channelInterrupted = pendingServiceRecovery,
-        launchSettled = launchSettled,
-        postMessageEnabled = isPostMessageEnabled(),
-        channelErrored = channelErrorEmitted,
-        callbackAvailable = callback != null,
-        destroyed = destroyed
-      )
-    )
-
   /**
    * Rebuilds the session and requests a fresh PostMessage channel for the page
    * that is already showing. The new session has to re-validate
-   * `use_as_origin`; its result drives the channel request through
-   * [maybeRequestPostMessageChannel], so `onChannelReady` is only emitted once
-   * the browser delivers the new port.
+   * `use_as_origin`; its result drives the channel request, so
+   * `onChannelReady` is only emitted once the browser delivers the new port.
    */
   private fun recoverPostMessageSession(client: CustomTabsClient) {
     Log.i(TAG, "Custom Tabs service reconnected; restoring the PostMessage channel.")
 
-    resetChannelForRecovery()
-    handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
+    browserConnection.clearSession()
+    postMessageChannel.beginRecovery()
 
     try {
       // warmup() is required before validating a relationship on a fresh
       // session; the result is only a hint and does not gate the recovery.
       val warmed = runCatching { client.warmup(0) }.getOrDefault(false)
       Log.i(TAG, "Custom Tabs warmup requested after reconnect: accepted=$warmed")
-      createSession(client, attempt = 1, recovering = true) { newSession ->
+      browserConnection.createSession(client, attempt = 1, recovering = true) { newSession ->
         // Recovery stays in progress until the new channel is actually ready,
         // so a disconnect in between is retried on the next reconnect.
-        submitPostMessageValidation(newSession)
+        postMessageChannel.submitValidation(newSession)
       }
     } catch (error: Exception) {
-      sessionRecoveryInProgress = false
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+      postMessageChannel.recoveryFailed(
         error.message
           ?: "The browser reconnected but the PostMessage channel could not be restored.",
         error
       )
     }
-  }
-
-  /**
-   * Clears the channel state that belonged to the disconnected session while
-   * keeping the page-level facts (`navigationFinished`, the verified origins).
-   * `channelClosedEmitted` is reset silently: the app already saw
-   * `onChannelClosed` when the service disconnected.
-   */
-  private fun resetChannelForRecovery() {
-    handler.removeCallbacks(channelTimeoutRunnable)
-    session = null
-    channelReady = false
-    channelRequested = false
-    channelClosedEmitted = false
-    postMessageValidationComplete = false
-    postMessageValidated = false
-  }
-
-  /**
-   * Creates the browser session, retrying a transient `null` result. Some
-   * browsers (observed on SDK 35/36 devices) return `null` from `newSession`
-   * intermittently, especially right after a process restart, even though a
-   * retry succeeds.
-   */
-  private fun createSession(
-    client: CustomTabsClient,
-    attempt: Int,
-    recovering: Boolean = false,
-    onSession: (CustomTabsSession) -> Unit
-  ) {
-    if (destroyed) {
-      unbind()
-      return
-    }
-    if (recovering) {
-      if (!sessionRecoveryInProgress) {
-        // A disconnect replaced this attempt. Keep the binding so the next
-        // onServiceConnected can start a fresh one.
-        Log.i(TAG, "Discarding a stale session recovery attempt.")
-        return
-      }
-    } else if (launchSettled) {
-      unbind()
-      return
-    }
-
-    val newSession = requestSession(client)
-    if (newSession != null) {
-      session = newSession
-      timeline.mark("session")
-      Log.i(
-        TAG,
-        "Custom Tabs session created after $attempt attempt(s), " +
-          "elapsed=${timeline.elapsedMs()}ms"
-      )
-      onSession(newSession)
-      return
-    }
-
-    if (attempt >= SESSION_MAX_ATTEMPTS) {
-      Log.w(
-        TAG,
-        "The browser returned a null Custom Tabs session after $attempt attempts."
-      )
-      handleSessionUnavailable(recovering)
-      return
-    }
-
-    Log.i(
-      TAG,
-      "The browser returned a null Custom Tabs session; retrying " +
-        "(${attempt + 1}/$SESSION_MAX_ATTEMPTS)."
-    )
-    handler.postDelayed(
-      {
-        if (!destroyed) {
-          if (recovering) {
-            if (sessionRecoveryInProgress) {
-              createSession(client, attempt + 1, recovering, onSession)
-            }
-          } else if (!launchSettled) {
-            createSession(client, attempt + 1, recovering, onSession)
-          }
-        }
-      },
-      SESSION_RETRY_DELAY_MS
-    )
-  }
-
-  /**
-   * Requests a session through the current API first and falls back to the
-   * legacy overload when the browser (or an older androidx.browser) does not
-   * support it.
-   */
-  private fun requestSession(client: CustomTabsClient): CustomTabsSession? {
-    val generation = ++sessionGeneration
-    val callback = createSessionCallback(generation)
-
-    val modern = runCatching { client.newSession(callback, SESSION_ID) }
-    modern.getOrNull()?.let { return it }
-
-    return runCatching { client.newSession(callback) }.getOrNull()
   }
 
   /**
@@ -819,9 +544,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
    */
   private fun handleSessionUnavailable(recovering: Boolean = false) {
     if (recovering) {
-      sessionRecoveryInProgress = false
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+      postMessageChannel.recoveryFailed(
         "The browser reconnected but could not create a session to restore the " +
           "PostMessage channel.",
         null
@@ -892,8 +615,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       )
       callback?.onLaunched()
 
-      if (isPostMessageEnabled()) {
-        handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
+      if (postMessageChannel.isEnabled()) {
+        postMessageChannel.armTimeout()
       }
       handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
     } catch (error: Exception) {
@@ -949,8 +672,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       handler.removeCallbacks(launchTimeoutRunnable)
       handler.removeCallbacks(connectTimeoutRunnable)
       handler.removeCallbacks(splashTimeoutRunnable)
-      unbind()
-      session = null
+      browserConnection.unbind()
+      browserConnection.clearSession()
 
       Log.i(
         TAG,
@@ -958,8 +681,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
           "timeline=${timeline.summary()}"
       )
 
-      if (isPostMessageEnabled()) {
-        emitChannelError(
+      if (postMessageChannel.isEnabled()) {
+        postMessageChannel.emitChannelError(
           "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
           "The browser could not create a Custom Tabs session, so the PostMessage channel " +
             "is unavailable. The URL was still opened in Custom Tabs.",
@@ -977,342 +700,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
         fallbackEligible = false
       )
     }
-  }
-
-  private fun submitPostMessageValidation(currentSession: CustomTabsSession) {
-    if (!isPostMessageEnabled()) {
-      return
-    }
-    val sourceOrigin = postMessageSourceOrigin ?: return
-    val submitted = currentSession.validateRelationship(
-      CustomTabsService.RELATION_USE_AS_ORIGIN,
-      Uri.parse(sourceOrigin),
-      null
-    )
-    if (!submitted) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "The browser rejected PostMessage origin validation for $sourceOrigin.",
-        null
-      )
-    }
-  }
-
-  private fun handleLaunchValidation(origin: String, validated: Boolean) {
-    if (launchSettled || !pendingLaunchOrigins.contains(origin)) {
-      return
-    }
-
-    cancelLaunchValidationTimeout(origin)
-    Log.i(TAG, "Digital Asset Links result for $origin: validated=$validated")
-
-    val decision = VerificationPolicy.onResult(
-      mode = verificationMode,
-      validated = validated,
-      attempt = launchValidationAttempts[origin] ?: 1,
-      maxAttempts = VALIDATION_MAX_ATTEMPTS,
-      failureCode = "ERR_TWA_VERIFICATION_FAILED",
-      failureMessage = "Digital Asset Links verification failed for $origin. Serve " +
-        "$origin/.well-known/assetlinks.json with this app's package name and " +
-        "signing certificate SHA-256 for the " +
-        "delegate_permission/common.handle_all_urls relation."
-    )
-
-    applyLaunchValidationDecision(origin, decision)
-  }
-
-  private fun submitLaunchValidation(origin: String, currentSession: CustomTabsSession) {
-    if (launchSettled || !pendingLaunchOrigins.contains(origin)) {
-      return
-    }
-
-    val submitted = currentSession.validateRelationship(
-      CustomTabsService.RELATION_HANDLE_ALL_URLS,
-      Uri.parse(origin),
-      null
-    )
-    if (!submitted) {
-      onLaunchValidationFailure(
-        origin,
-        "ERR_TWA_VERIFICATION_UNAVAILABLE",
-        "The browser rejected the Digital Asset Links verification request for $origin."
-      )
-      return
-    }
-
-    armLaunchValidationTimeout(origin)
-  }
-
-  /**
-   * Each attempt gets its own deadline so a browser that never answers still
-   * consumes an attempt and is retried, instead of failing the launch without
-   * exhausting [VALIDATION_MAX_ATTEMPTS].
-   */
-  private fun armLaunchValidationTimeout(origin: String) {
-    cancelLaunchValidationTimeout(origin)
-
-    val timeout = Runnable {
-      launchValidationTimeouts.remove(origin)
-      if (launchSettled || !pendingLaunchOrigins.contains(origin)) {
-        return@Runnable
-      }
-      Log.i(TAG, "Digital Asset Links verification timed out for $origin.")
-      onLaunchValidationFailure(
-        origin,
-        "ERR_TWA_VERIFICATION_TIMEOUT",
-        "Digital Asset Links verification timed out for $origin. The browser did not " +
-          "respond within ${VALIDATION_ATTEMPT_TIMEOUT_MS / 1000} seconds."
-      )
-    }
-
-    launchValidationTimeouts[origin] = timeout
-    handler.postDelayed(timeout, VALIDATION_ATTEMPT_TIMEOUT_MS)
-  }
-
-  private fun cancelLaunchValidationTimeout(origin: String) {
-    launchValidationTimeouts.remove(origin)?.let { handler.removeCallbacks(it) }
-  }
-
-  private fun cancelAllLaunchValidationTimeouts() {
-    launchValidationTimeouts.values.forEach { handler.removeCallbacks(it) }
-    launchValidationTimeouts.clear()
-  }
-
-  /**
-   * A Digital Asset Links result can be `false` on the first cold request even
-   * when the origin serves a valid `assetlinks.json` (for example the first
-   * launch right after install); a later request usually succeeds. Retry the
-   * validation a few times before reporting the failure. Permissive mode never
-   * blocks on this.
-   */
-  private fun onLaunchValidationFailure(origin: String, code: String, message: String) {
-    if (launchSettled || !pendingLaunchOrigins.contains(origin)) {
-      return
-    }
-
-    val decision = VerificationPolicy.onResult(
-      mode = verificationMode,
-      validated = false,
-      attempt = launchValidationAttempts[origin] ?: 1,
-      maxAttempts = VALIDATION_MAX_ATTEMPTS,
-      failureCode = code,
-      failureMessage = message
-    )
-
-    applyLaunchValidationDecision(origin, decision)
-  }
-
-  private fun applyLaunchValidationDecision(
-    origin: String,
-    decision: VerificationDecision
-  ) {
-    when (decision) {
-      VerificationDecision.Retry -> {
-        cancelLaunchValidationTimeout(origin)
-        val attempts = launchValidationAttempts[origin] ?: 1
-        launchValidationAttempts[origin] = attempts + 1
-        Log.i(
-          TAG,
-          "Retrying Digital Asset Links verification for $origin " +
-            "(${attempts + 1}/$VALIDATION_MAX_ATTEMPTS)."
-        )
-        handler.postDelayed(
-          {
-            val currentSession = session
-            if (currentSession == null) {
-              failLaunch(
-                "ERR_TWA_VERIFICATION_UNAVAILABLE",
-                "The browser disconnected before Digital Asset Links verification for $origin " +
-                  "completed.",
-                null,
-                fallbackEligible = false
-              )
-            } else {
-              submitLaunchValidation(origin, currentSession)
-            }
-          },
-          VALIDATION_RETRY_DELAY_MS
-        )
-      }
-      VerificationDecision.Verified -> {
-        cancelLaunchValidationTimeout(origin)
-        pendingLaunchOrigins.remove(origin)
-        launchValidationAttempts.remove(origin)
-        if (pendingLaunchOrigins.isEmpty()) {
-          onVerificationSatisfied()
-        }
-      }
-      VerificationDecision.ProceedUnverified -> {
-        cancelLaunchValidationTimeout(origin)
-        pendingLaunchOrigins.remove(origin)
-        launchValidationAttempts.remove(origin)
-        onVerificationSatisfied()
-      }
-      is VerificationDecision.Reject -> {
-        cancelLaunchValidationTimeout(origin)
-        pendingLaunchOrigins.remove(origin)
-        launchValidationAttempts.remove(origin)
-        failLaunch(decision.code, decision.message, null, fallbackEligible = false)
-      }
-    }
-  }
-
-  private fun handlePostMessageValidation(origin: String, validated: Boolean) {
-    val sourceOrigin = postMessageSourceOrigin ?: return
-    if (!origin.equals(sourceOrigin, ignoreCase = true) || postMessageValidationComplete) {
-      return
-    }
-
-    postMessageValidationComplete = true
-    postMessageValidated = validated
-    Log.i(TAG, "PostMessage use_as_origin result for $origin: validated=$validated")
-
-    if (!validated) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_VERIFICATION_FAILED",
-        "Digital Asset Links verification failed for $origin with the " +
-          "delegate_permission/common.use_as_origin relation required by PostMessage.",
-        null
-      )
-      return
-    }
-
-    maybeRequestPostMessageChannel()
-  }
-
-  /**
-   * Returns whether the finished navigation should re-open a channel that the
-   * browser closed on a previous document.
-   *
-   * Chrome closes the channel whenever the page commits a cross-document
-   * navigation and expects the client to request a new one for the new
-   * document. Only re-request when the channel was previously open and no
-   * terminal failure was reported, so a rejected channel is never retried and
-   * a healthy channel is never torn down by an unrelated navigation event.
-   */
-  private fun shouldReconnectChannel(): Boolean =
-    PostMessageReconnectPolicy.shouldReconnect(
-      PostMessageChannelState(
-        autoReconnect = postMessageAutoReconnect,
-        launchSettled = launchSettled,
-        postMessageEnabled = isPostMessageEnabled(),
-        validated = postMessageValidated,
-        channelReady = channelReady,
-        channelErrored = channelErrorEmitted
-      )
-    )
-
-  /**
-   * Re-requests the PostMessage channel for the document loaded by the
-   * navigation that just finished.
-   *
-   * The browser discards the old port on the new document, so the page gets a
-   * fresh `MessagePort` and a new `onChannelReady`. `onChannelClosed` is
-   * emitted first so apps can observe the gap instead of writing into a dead
-   * channel.
-   */
-  private fun reconnectPostMessageChannel() {
-    if (!shouldReconnectChannel()) {
-      maybeRequestPostMessageChannel()
-      return
-    }
-
-    val currentSession = session ?: return
-    val sourceOrigin = postMessageSourceOrigin ?: return
-    val targetOrigin = postMessageTargetOrigin ?: return
-
-    Log.i(TAG, "PostMessage channel closed by navigation; reconnecting.")
-
-    // Report the old channel as closed, then re-arm the latches so the new
-    // channel can become ready. This is not a terminal state: the flags below
-    // are cleared again so `onMessageChannelReady` is accepted for the new
-    // document.
-    emitChannelClosed()
-    channelReady = false
-    channelRequested = false
-    channelClosedEmitted = false
-
-    handler.removeCallbacks(channelTimeoutRunnable)
-    handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
-
-    channelRequested = true
-
-    val accepted = try {
-      currentSession.requestPostMessageChannel(
-        Uri.parse(sourceOrigin),
-        Uri.parse(targetOrigin),
-        Bundle()
-      )
-    } catch (error: Exception) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        error.message ?: "The browser rejected the PostMessage channel request.",
-        error
-      )
-      return
-    }
-
-    if (!accepted) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "The browser rejected the PostMessage channel request while reconnecting. " +
-          "Ensure androidx.browser.customtabs.PostMessageService is declared and the browser " +
-          "supports TWA PostMessage (Chrome 115+).",
-        null
-      )
-      return
-    }
-
-    Log.i(TAG, "Re-requested PostMessage channel: source=$sourceOrigin target=$targetOrigin")
-  }
-
-  private fun maybeRequestPostMessageChannel() {
-    if (
-      !launchSettled ||
-      channelRequested ||
-      channelReady ||
-      channelErrorEmitted ||
-      channelClosedEmitted
-    ) {
-      return
-    }
-    if (!isPostMessageEnabled() || !postMessageValidated || !navigationFinished) {
-      return
-    }
-
-    val currentSession = session ?: return
-    val sourceOrigin = postMessageSourceOrigin ?: return
-    val targetOrigin = postMessageTargetOrigin ?: return
-
-    channelRequested = true
-
-    val accepted = try {
-      currentSession.requestPostMessageChannel(
-        Uri.parse(sourceOrigin),
-        Uri.parse(targetOrigin),
-        Bundle()
-      )
-    } catch (error: Exception) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        error.message ?: "The browser rejected the PostMessage channel request.",
-        error
-      )
-      return
-    }
-
-    if (!accepted) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "The browser rejected the PostMessage channel request. Ensure " +
-          "androidx.browser.customtabs.PostMessageService is declared and the browser " +
-          "supports TWA PostMessage (Chrome 115+).",
-        null
-      )
-      return
-    }
-
-    Log.i(TAG, "Requested PostMessage channel: source=$sourceOrigin target=$targetOrigin")
   }
 
   private fun prepareSplashScreen(currentSession: CustomTabsSession) {
@@ -1418,8 +805,8 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       )
       callback?.onLaunched()
 
-      if (isPostMessageEnabled()) {
-        handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
+      if (postMessageChannel.isEnabled()) {
+        postMessageChannel.armTimeout()
       }
       handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
     } catch (error: Exception) {
@@ -1441,35 +828,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private fun canLaunchFromActivity(): Boolean =
     !activity.isFinishing && !activity.isDestroyed
 
-  private fun isPostMessageEnabled(): Boolean =
-    postMessageSourceOrigin != null && postMessageTargetOrigin != null
-
-  private fun emitChannelError(code: String, message: String, cause: Throwable?) {
-    if (channelErrorEmitted || channelClosedEmitted) {
-      return
-    }
-    channelErrorEmitted = true
-    sessionRecoveryInProgress = false
-    handler.removeCallbacks(channelTimeoutRunnable)
-    Log.w(TAG, "$code: $message", cause)
-    callback?.onChannelError(code, message)
-  }
-
-  private fun emitChannelClosed() {
-    // Any close path invalidates the pending readiness deadline, even when no
-    // channel event has to be reported.
-    handler.removeCallbacks(channelTimeoutRunnable)
-    if (channelClosedEmitted || channelErrorEmitted) {
-      return
-    }
-    if (!channelReady && !channelRequested) {
-      return
-    }
-    channelClosedEmitted = true
-    Log.i(TAG, "PostMessage channel closed.")
-    callback?.onChannelClosed()
-  }
-
   private fun failLaunch(
     code: String,
     message: String,
@@ -1483,11 +841,11 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     handler.removeCallbacks(launchTimeoutRunnable)
     handler.removeCallbacks(splashTimeoutRunnable)
     handler.removeCallbacks(connectTimeoutRunnable)
-    handler.removeCallbacks(channelTimeoutRunnable)
+    postMessageChannel.cancelTimeout()
     handler.removeCallbacks(firstNavigationTimeoutRunnable)
-    cancelAllLaunchValidationTimeouts()
-    unbind()
-    session = null
+    launchVerification.cancelAllTimeouts()
+    browserConnection.unbind()
+    browserConnection.clearSession()
 
     Log.w(TAG, "Launch failed: $code: $message (timeline=${timeline.summary()})", cause)
 
@@ -1496,30 +854,9 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     callback?.onError(code, message, cause, fallbackEligible)
   }
 
-  private fun unbind() {
-    val currentConnection = connection ?: return
-    connection = null
-    try {
-      appContext.unbindService(currentConnection)
-    } catch (_: IllegalArgumentException) {
-      // The service was already unbound.
-    }
-  }
-
   private companion object {
-    // Safety net above VALIDATION_MAX_ATTEMPTS * VALIDATION_ATTEMPT_TIMEOUT_MS
-    // plus the retry delays.
+    // Safety net above the per-origin validation attempts and deadlines.
     const val LAUNCH_TIMEOUT_MS = 45_000L
-    const val VALIDATION_MAX_ATTEMPTS = 3
-    const val VALIDATION_RETRY_DELAY_MS = 1_500L
-    const val VALIDATION_ATTEMPT_TIMEOUT_MS = 10_000L
-    const val CHANNEL_TIMEOUT_MS = 25_000L
-
-    // The same stable id used by android-browser-helper's TwaLauncher, so the
-    // browser can restore session state across launches/process restarts.
-    const val SESSION_ID = 96375
-    const val SESSION_MAX_ATTEMPTS = 3
-    const val SESSION_RETRY_DELAY_MS = 300L
 
     // Custom Tabs can open without a session, so do not wait for the full
     // launch timeout before falling back to a session-less launch.
