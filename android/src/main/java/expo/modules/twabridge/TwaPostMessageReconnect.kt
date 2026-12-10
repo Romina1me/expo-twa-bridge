@@ -45,3 +45,44 @@ internal object PostMessageReconnectPolicy {
       state.channelReady &&
       !state.channelErrored
 }
+
+/**
+ * Snapshot used to decide whether a Custom Tabs service reconnection should
+ * rebuild the PostMessage channel.
+ *
+ * A service disconnect invalidates the browser session and its `MessagePort`.
+ * Android may call `onServiceConnected` again for the same binding, and
+ * discarding that callback leaves the running TWA without a native channel.
+ * Recovery is only safe when the launch already settled, the channel had
+ * actually been open, no terminal failure was reported, and the launcher can
+ * still report the recovered channel.
+ */
+internal data class PostMessageServiceRecoveryState(
+  /** A disconnect interrupted a channel that was already open. */
+  val channelInterrupted: Boolean,
+  /** The launch settled; the TWA or Custom Tab is actually showing. */
+  val launchSettled: Boolean,
+  /** `sourceOrigin` and `targetOrigin` were both resolved. */
+  val postMessageEnabled: Boolean,
+  /** A terminal channel failure was already reported. */
+  val channelErrored: Boolean,
+  /** The launcher still has a callback to report the recovered channel to. */
+  val callbackAvailable: Boolean,
+  /** The launcher was destroyed and must not create new sessions. */
+  val destroyed: Boolean
+)
+
+internal object PostMessageServiceRecoveryPolicy {
+
+  /**
+   * Returns whether a reconnected Custom Tabs service should recreate the
+   * session and request a fresh channel for the page that is already showing.
+   */
+  fun shouldRecover(state: PostMessageServiceRecoveryState): Boolean =
+    state.channelInterrupted &&
+      state.launchSettled &&
+      state.postMessageEnabled &&
+      !state.channelErrored &&
+      state.callbackAvailable &&
+      !state.destroyed
+}
