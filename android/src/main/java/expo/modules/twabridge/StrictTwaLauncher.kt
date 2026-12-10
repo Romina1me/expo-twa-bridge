@@ -2,7 +2,6 @@ package expo.modules.twabridge
 
 import android.app.Activity
 import android.net.Uri
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -60,8 +59,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var verificationMode: VerificationMode = VerificationMode.PERMISSIVE
   private var splashScreen: SplashScreenConfig? = null
   private var verificationSatisfied = false
-  private var splashResolved = false
-  private var splashParams: Bundle? = null
 
   private var destroyed = false
 
@@ -92,6 +89,19 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
       override fun onVerificationFailed(code: String, message: String) {
         failLaunch(code, message, null, fallbackEligible = false)
+      }
+    }
+  )
+
+  private val splashScreenController: TwaSplashScreenController = TwaSplashScreenController(
+    activity = activity,
+    handler = handler,
+    host = object : TwaSplashScreenController.Host {
+      override val isLaunchSettled: Boolean
+        get() = launchSettled
+
+      override fun onSplashResolved() {
+        this@StrictTwaLauncher.maybeLaunch()
       }
     }
   )
@@ -196,8 +206,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
         "Splash screen preparation did not finish within " +
           "${LAUNCH_TIMEOUT_MS / 1000} seconds; launching without it."
       )
-      splashParams = null
-      splashResolved = true
+      splashScreenController.resolveWithoutSplash()
       maybeLaunch()
       return@Runnable
     }
@@ -228,20 +237,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       }
       else -> Unit
     }
-  }
-
-  private val splashTimeoutRunnable = Runnable {
-    if (launchSettled || splashResolved) {
-      return@Runnable
-    }
-    Log.w(
-      TAG,
-      "Splash screen preparation timed out after ${SPLASH_TIMEOUT_MS / 1000} seconds; " +
-        "launching without it."
-    )
-    splashParams = null
-    splashResolved = true
-    maybeLaunch()
   }
 
   private val connectTimeoutRunnable = Runnable {
@@ -334,7 +329,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     launchVerification.addOrigins(listOf(mainOrigin) + additionalTrustedOrigins)
 
     browserConnection.connect(providerPackage) { newSession ->
-      prepareSplashScreen(newSession)
+      splashScreenController.prepare(splashScreen, providerPackage, newSession)
 
       if (VerificationPolicy.requiresPreLaunchVerification(verificationMode)) {
         launchVerification.submitAll(newSession, verificationMode)
@@ -413,7 +408,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     browserConnection.invalidateSessionGeneration()
     launchSettled = true
     handler.removeCallbacks(launchTimeoutRunnable)
-    handler.removeCallbacks(splashTimeoutRunnable)
+    splashScreenController.cancelTimeout()
     handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(firstNavigationTimeoutRunnable)
     launchVerification.cancelAllTimeouts()
@@ -449,7 +444,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     callback: Callback
   ) {
     handler.removeCallbacks(launchTimeoutRunnable)
-    handler.removeCallbacks(splashTimeoutRunnable)
+    splashScreenController.reset(splashScreen)
     handler.removeCallbacks(connectTimeoutRunnable)
     handler.removeCallbacks(firstNavigationTimeoutRunnable)
     launchVerification.reset()
@@ -459,8 +454,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     this.verificationMode = verificationMode
     this.splashScreen = splashScreen
     this.verificationSatisfied = false
-    this.splashResolved = splashScreen == null
-    this.splashParams = null
     this.displayMode = null
     this.additionalTrustedOrigins = emptyList()
     postMessageChannel.reset(
@@ -671,7 +664,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       launchSettled = true
       handler.removeCallbacks(launchTimeoutRunnable)
       handler.removeCallbacks(connectTimeoutRunnable)
-      handler.removeCallbacks(splashTimeoutRunnable)
+      splashScreenController.cancelTimeout()
       browserConnection.unbind()
       browserConnection.clearSession()
 
@@ -702,33 +695,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
   }
 
-  private fun prepareSplashScreen(currentSession: CustomTabsSession) {
-    val config = splashScreen
-    if (config == null) {
-      splashResolved = true
-      return
-    }
-
-    val provider = providerPackage
-    if (provider == null || !TwaSplashScreen.areSplashScreensSupported(activity, provider)) {
-      Log.i(TAG, "Splash screens are not supported by $provider; launching without one.")
-      splashResolved = true
-      return
-    }
-
-    handler.postDelayed(splashTimeoutRunnable, SPLASH_TIMEOUT_MS)
-
-    TwaSplashScreen.prepare(activity, provider, currentSession, config) { params ->
-      handler.removeCallbacks(splashTimeoutRunnable)
-      if (launchSettled) {
-        return@prepare
-      }
-      splashParams = params
-      splashResolved = true
-      maybeLaunch()
-    }
-  }
-
   private fun onVerificationSatisfied() {
     if (launchSettled) {
       return
@@ -739,7 +705,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   /** Launches only after verification passed and splash preparation settled. */
   private fun maybeLaunch() {
-    if (launchSettled || !verificationSatisfied || !splashResolved) {
+    if (launchSettled || !verificationSatisfied || !splashScreenController.resolved) {
       return
     }
     launchValidated()
@@ -776,7 +742,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       if (additionalTrustedOrigins.isNotEmpty()) {
         builder.setAdditionalTrustedOrigins(additionalTrustedOrigins)
       }
-      splashParams?.let { builder.setSplashScreenParams(it) }
+      splashScreenController.params?.let { builder.setSplashScreenParams(it) }
 
       val intent = builder.build(currentSession)
       // Route the launch to the verified provider instead of the system default.
@@ -786,13 +752,13 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       Log.i(
         TAG,
         "Dispatching the TWA intent: provider=$providerPackage, url=$uri, " +
-          "splash=${splashParams != null}, timeline=${timeline.summary()}"
+          "splash=${splashScreenController.params != null}, timeline=${timeline.summary()}"
       )
       intent.launchTrustedWebActivity(activity)
 
       launchSettled = true
       handler.removeCallbacks(launchTimeoutRunnable)
-      handler.removeCallbacks(splashTimeoutRunnable)
+      splashScreenController.cancelTimeout()
       handler.removeCallbacks(connectTimeoutRunnable)
 
       // The system accepted the intent. That is not proof the page loaded, and
@@ -839,7 +805,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
     launchSettled = true
     handler.removeCallbacks(launchTimeoutRunnable)
-    handler.removeCallbacks(splashTimeoutRunnable)
+    splashScreenController.cancelTimeout()
     handler.removeCallbacks(connectTimeoutRunnable)
     postMessageChannel.cancelTimeout()
     handler.removeCallbacks(firstNavigationTimeoutRunnable)
@@ -861,10 +827,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     // Custom Tabs can open without a session, so do not wait for the full
     // launch timeout before falling back to a session-less launch.
     const val CUSTOM_TABS_CONNECT_TIMEOUT_MS = 15_000L
-
-    // The splash screen is optional; never let it block an otherwise verified
-    // launch.
-    const val SPLASH_TIMEOUT_MS = 10_000L
 
     // Diagnostic only: report that the browser never reported a navigation.
     const val FIRST_NAVIGATION_TIMEOUT_MS = 12_000L
