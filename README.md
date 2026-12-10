@@ -285,6 +285,12 @@ Without `autoReconnect` (the default) the channel is created once per launch and
 stays closed after a navigation; relaunch to get a new one. A channel that failed
 terminally is never retried automatically.
 
+If the Custom Tabs service disconnects and Android later reconnects it, the
+module creates a new session and reopens the channel for the page that is still
+showing, then emits `onChannelReady` again. This is independent of
+`autoReconnect` and does not relaunch the TWA. If the browser process took the
+page down with it, relaunch instead.
+
 ### Listeners
 
 Each listener returns an `EventSubscription` with a `remove()` method.
@@ -326,7 +332,7 @@ const subscriptions = [
     console.log('navigation:', signal);
   }),
   ExpoTwaBridge.addServiceDisconnectedListener(() => {
-    // The browser process was reclaimed; relaunch to recover.
+    // The browser service dropped; PostMessage is restored if it reconnects.
   }),
 ];
 ```
@@ -520,10 +526,13 @@ Common causes:
 - PostMessage is one `sourceOrigin` / `targetOrigin` pair.
   `additionalTrustedOrigins` does not add channels.
 - The channel is created once per launch, after the first navigation finishes.
-  By default there is no automatic reconnection, so relaunch after a service
-  disconnect. `postMessage: { autoReconnect: true }` re-establishes the channel
-  after cross-document navigations; it does not recover a channel that failed
-  verification or a browser service that disconnected.
+  By default there is no automatic reconnection after a cross-document
+  navigation, so relaunch to get a new port. `postMessage: { autoReconnect: true }`
+  re-establishes the channel after those navigations. Independently of that
+  option, when Android reconnects the Custom Tabs service after a disconnect,
+  the module rebuilds the session and reopens the channel for the existing
+  page. A channel that failed verification is never retried, and a browser
+  process that took the page down with it still needs a relaunch.
 - Messages sent before `onChannelReady` are rejected, not queued.
 - The WebView fallback has no PostMessage channel and is never reported as
   verified. It is only used for browser, session, and launch problems.
