@@ -251,8 +251,10 @@ export const ExpoTwaBridge = {
    * Called when the browser's Custom Tabs service disconnects after a launch
    * settled, for example when the browser process is reclaimed.
    *
-   * The TWA shows whatever the browser had already rendered. Relaunching is the
-   * only recovery.
+   * The TWA shows whatever the browser had already rendered. When Android
+   * reconnects the service, the module rebuilds the session and reopens the
+   * PostMessage channel for the existing page. If the browser process took the
+   * page down with it, relaunch to recover.
    */
   addServiceDisconnectedListener(listener: () => void): EventSubscription {
     return ExpoTwaBridgeModule.addListener('onServiceDisconnected', listener);

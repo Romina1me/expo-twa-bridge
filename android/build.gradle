@@ -4,13 +4,13 @@ plugins {
 }
 
 group = 'expo.modules.twabridge'
-version = '0.1.3'
+version = '0.1.4'
 
 android {
   namespace "expo.modules.twabridge"
   defaultConfig {
     versionCode 1
-    versionName "0.1.3"
+    versionName "0.1.4"
   }
   lintOptions {
     abortOnError false
