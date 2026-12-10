@@ -65,7 +65,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var launchSettled = false
   private var openWithoutSession = false
   private var timeline = LaunchTimeline()
-  private var sawNavigationEvent = false
 
   private val postMessageChannel: TwaPostMessageChannel = TwaPostMessageChannel(
     handler = handler,
@@ -175,7 +174,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       }
 
       override fun onNavigationEvent(signal: NavigationSignal) {
-        handleNavigationEvent(signal)
+        navigationMonitor.handle(signal)
       }
 
       override fun onMessageChannelReady() {
@@ -190,6 +189,24 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   private val session: CustomTabsSession?
     get() = browserConnection.session
+
+  private val navigationMonitor: TwaNavigationMonitor = TwaNavigationMonitor(
+    handler = handler,
+    host = object : TwaNavigationMonitor.Host {
+      override val isLaunchSettled: Boolean
+        get() = launchSettled
+
+      override val callback: Callback?
+        get() = this@StrictTwaLauncher.callback
+
+      override val timeline: LaunchTimeline
+        get() = this@StrictTwaLauncher.timeline
+
+      override fun onNavigationFinished() {
+        postMessageChannel.onNavigationFinished()
+      }
+    }
+  )
 
   private val launchTimeoutRunnable = Runnable {
     if (launchSettled) {
@@ -248,41 +265,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
         "opening Custom Tabs without a browser session."
     )
     openCustomTabWithoutSession()
-  }
-
-  /**
-   * Diagnostics only. A TWA whose page never starts loading produces no
-   * navigation callback at all, which is otherwise indistinguishable from a
-   * healthy launch. This reports that absence; it never fails or replaces the
-   * launch, because Android cannot tell a slow page from a page that will never
-   * paint.
-   */
-  private val firstNavigationTimeoutRunnable = Runnable {
-    if (sawNavigationEvent || !launchSettled) {
-      return@Runnable
-    }
-    Log.w(
-      TAG,
-      "No navigation event arrived within " +
-        "${FIRST_NAVIGATION_TIMEOUT_MS / 1000} seconds of the launch. " +
-        "The page may not have started loading. Timeline: ${timeline.summary()}"
-    )
-    callback?.onNavigationEvent(NavigationSignal.FIRST_NAVIGATION_TIMEOUT)
-  }
-
-  private fun handleNavigationEvent(signal: NavigationSignal) {
-    if (!sawNavigationEvent) {
-      sawNavigationEvent = true
-      handler.removeCallbacks(firstNavigationTimeoutRunnable)
-    }
-
-    timeline.mark(signal.value)
-    Log.i(TAG, "Navigation event: ${signal.value} (${timeline.summary()})")
-    callback?.onNavigationEvent(signal)
-
-    if (signal == NavigationSignal.FINISHED) {
-      postMessageChannel.onNavigationFinished()
-    }
   }
 
   /**
@@ -409,7 +391,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     handler.removeCallbacks(launchTimeoutRunnable)
     splashScreenController.cancelTimeout()
     handler.removeCallbacks(connectTimeoutRunnable)
-    handler.removeCallbacks(firstNavigationTimeoutRunnable)
+    navigationMonitor.cancelTimeout()
     launchVerification.cancelAllTimeouts()
     browserConnection.unbind()
     browserConnection.clearSession()
@@ -445,7 +427,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     handler.removeCallbacks(launchTimeoutRunnable)
     splashScreenController.reset(splashScreen)
     handler.removeCallbacks(connectTimeoutRunnable)
-    handler.removeCallbacks(firstNavigationTimeoutRunnable)
+    navigationMonitor.cancelTimeout()
     launchVerification.reset()
 
     this.providerPackage = providerPackage
@@ -465,7 +447,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     this.openWithoutSession = false
     this.destroyed = false
     this.timeline = LaunchTimeline()
-    this.sawNavigationEvent = false
+    navigationMonitor.reset()
   }
 
   /**
@@ -608,7 +590,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       if (postMessageChannel.isEnabled()) {
         postMessageChannel.armTimeout()
       }
-      handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
+      navigationMonitor.armAfterDispatch()
     } catch (error: Exception) {
       failLaunch(
         "ERR_TWA_FALLBACK_FAILED",
@@ -679,7 +661,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       }
 
       callback?.onLaunched()
-      handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
+      navigationMonitor.armAfterDispatch()
     } catch (error: Exception) {
       failLaunch(
         "ERR_TWA_FALLBACK_FAILED",
@@ -767,7 +749,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       if (postMessageChannel.isEnabled()) {
         postMessageChannel.armTimeout()
       }
-      handler.postDelayed(firstNavigationTimeoutRunnable, FIRST_NAVIGATION_TIMEOUT_MS)
+      navigationMonitor.armAfterDispatch()
     } catch (error: Exception) {
       Log.e(TAG, "The TWA intent could not be launched.", error)
       failLaunch(
@@ -801,7 +783,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     splashScreenController.cancelTimeout()
     handler.removeCallbacks(connectTimeoutRunnable)
     postMessageChannel.cancelTimeout()
-    handler.removeCallbacks(firstNavigationTimeoutRunnable)
+    navigationMonitor.cancelTimeout()
     launchVerification.cancelAllTimeouts()
     browserConnection.unbind()
     browserConnection.clearSession()
@@ -820,8 +802,5 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     // Custom Tabs can open without a session, so do not wait for the full
     // launch timeout before falling back to a session-less launch.
     const val CUSTOM_TABS_CONNECT_TIMEOUT_MS = 15_000L
-
-    // Diagnostic only: report that the browser never reported a navigation.
-    const val FIRST_NAVIGATION_TIMEOUT_MS = 12_000L
   }
 }
