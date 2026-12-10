@@ -6,11 +6,9 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsClient
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.browser.customtabs.CustomTabsService
 import androidx.browser.customtabs.CustomTabsSession
 import androidx.browser.trusted.TrustedWebActivityDisplayMode
-import androidx.browser.trusted.TrustedWebActivityIntentBuilder
 
 /**
  * Orchestrates a TWA or Custom Tabs launch: verifies the requested origins,
@@ -51,6 +49,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   }
 
   private val handler = Handler(Looper.getMainLooper())
+  private val intentDispatcher = TwaIntentDispatcher(activity)
 
   private var providerPackage: String? = null
   private var uri: Uri? = null
@@ -595,9 +594,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
 
     try {
-      val customTabsIntent = CustomTabsIntent.Builder(currentSession).build()
-      customTabsIntent.intent.setPackage(providerPackage)
-      customTabsIntent.launchUrl(activity, uri)
+      intentDispatcher.launchCustomTabs(currentSession, uri, providerPackage)
 
       timeline.mark("dispatched")
       launchSettled = true
@@ -656,9 +653,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
 
     try {
-      val customTabsIntent = CustomTabsIntent.Builder().build()
-      customTabsIntent.intent.setPackage(providerPackage)
-      customTabsIntent.launchUrl(activity, targetUri)
+      intentDispatcher.launchCustomTabsWithoutSession(targetUri, providerPackage)
 
       timeline.mark("dispatched")
       launchSettled = true
@@ -738,23 +733,21 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     }
 
     try {
-      val builder = TrustedWebActivityIntentBuilder(uri).setDisplayMode(displayMode)
-      if (additionalTrustedOrigins.isNotEmpty()) {
-        builder.setAdditionalTrustedOrigins(additionalTrustedOrigins)
+      intentDispatcher.launchTrustedWebActivity(
+        uri = uri,
+        displayMode = displayMode,
+        additionalTrustedOrigins = additionalTrustedOrigins,
+        splashParams = splashScreenController.params,
+        session = currentSession,
+        providerPackage = providerPackage
+      ) {
+        timeline.mark("dispatch")
+        Log.i(
+          TAG,
+          "Dispatching the TWA intent: provider=$providerPackage, url=$uri, " +
+            "splash=${splashScreenController.params != null}, timeline=${timeline.summary()}"
+        )
       }
-      splashScreenController.params?.let { builder.setSplashScreenParams(it) }
-
-      val intent = builder.build(currentSession)
-      // Route the launch to the verified provider instead of the system default.
-      intent.intent.setPackage(providerPackage)
-
-      timeline.mark("dispatch")
-      Log.i(
-        TAG,
-        "Dispatching the TWA intent: provider=$providerPackage, url=$uri, " +
-          "splash=${splashScreenController.params != null}, timeline=${timeline.summary()}"
-      )
-      intent.launchTrustedWebActivity(activity)
 
       launchSettled = true
       handler.removeCallbacks(launchTimeoutRunnable)
