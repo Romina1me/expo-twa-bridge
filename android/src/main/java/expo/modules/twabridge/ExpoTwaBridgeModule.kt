@@ -2,25 +2,12 @@ package expo.modules.twabridge
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Color
 import android.net.Uri
 import android.util.Log
-import android.view.WindowManager
 import androidx.browser.customtabs.CustomTabsService
-import androidx.browser.trusted.TrustedWebActivityDisplayMode
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-
-private const val DISPLAY_MODE_DEFAULT = "default"
-private const val DISPLAY_MODE_IMMERSIVE = "immersive"
-private val DEFAULT_SPLASH_BACKGROUND_COLOR = Color.WHITE
-
-private data class PostMessageConfig(
-  val sourceOrigin: String,
-  val targetOrigin: String,
-  val autoReconnect: Boolean
-)
 
 class ExpoTwaBridgeModule : Module() {
   private var launcher: StrictTwaLauncher? = null
@@ -56,81 +43,30 @@ class ExpoTwaBridgeModule : Module() {
         return@AsyncFunction
       }
 
-      val uri = parseHttpsUrl(url)
-      if (uri == null) {
-        promise.reject(
-          "ERR_TWA_INVALID_URL",
-          "Only absolute HTTPS URLs can be opened in a Trusted Web Activity.",
-          null
-        )
+      val parseResult = TwaLaunchRequestParser.parse(
+        url = url,
+        displayMode = displayMode,
+        fallback = fallback,
+        browserPackage = browserPackage,
+        additionalTrustedOrigins = additionalTrustedOrigins,
+        options = options,
+        verification = verification
+      )
+      if (parseResult is TwaLaunchRequestParseResult.Failure) {
+        promise.reject(parseResult.code, parseResult.message, null)
         return@AsyncFunction
       }
 
-      val mode = parseDisplayMode(displayMode)
-      if (mode == null) {
-        promise.reject(
-          "ERR_TWA_INVALID_DISPLAY_MODE",
-          "displayMode must be either \"immersive\" or \"default\".",
-          null
-        )
-        return@AsyncFunction
-      }
-      val immersive = mode is TrustedWebActivityDisplayMode.ImmersiveMode
-
-      val fallbackPolicy = FallbackPolicy.fromValue(fallback)
-      if (fallbackPolicy == null) {
-        promise.reject(
-          "ERR_TWA_INVALID_FALLBACK_MODE",
-          "fallback must be either \"custom-tabs\", \"webview\" or \"none\".",
-          null
-        )
-        return@AsyncFunction
-      }
-
-      val verificationMode = VerificationMode.fromValue(verification)
-      if (verificationMode == null) {
-        promise.reject(
-          "ERR_TWA_INVALID_VERIFICATION_MODE",
-          "verification must be either \"strict\" or \"permissive\".",
-          null
-        )
-        return@AsyncFunction
-      }
-
-      val trustedOrigins = parseTrustedOrigins(additionalTrustedOrigins)
-      if (trustedOrigins == null) {
-        promise.reject(
-          "ERR_TWA_INVALID_ORIGIN",
-          "additionalTrustedOrigins must contain absolute HTTPS origins without a path.",
-          null
-        )
-        return@AsyncFunction
-      }
-
-      val postMessageOptions = options?.postMessage
-      val postMessageConfig = parsePostMessageConfig(uri, postMessageOptions)
-      if (postMessageOptions != null && postMessageConfig == null) {
-        promise.reject(
-          "ERR_TWA_POSTMESSAGE_INVALID_ORIGIN",
-          "PostMessage origins must be absolute HTTPS origins without a path.",
-          null
-        )
-        return@AsyncFunction
-      }
-
-      val splashScreenOptions = options?.splashScreen
-      val splashScreenConfig = parseSplashScreenConfig(splashScreenOptions)
-      if (splashScreenOptions != null && splashScreenConfig == null) {
-        promise.reject(
-          "ERR_TWA_INVALID_SPLASH_SCREEN",
-          "splashScreen must include an image or a hex backgroundColor such as " +
-            "\"#RRGGBB\" or \"#AARRGGBB\".",
-          null
-        )
-        return@AsyncFunction
-      }
-
-      val requestedPackage = browserPackage?.takeIf { it.isNotBlank() }
+      val request = (parseResult as TwaLaunchRequestParseResult.Success).request
+      val uri = request.uri
+      val mode = request.displayMode
+      val immersive = request.immersive
+      val fallbackPolicy = request.fallbackPolicy
+      val verificationMode = request.verificationMode
+      val trustedOrigins = request.trustedOrigins
+      val postMessageConfig = request.postMessageConfig
+      val splashScreenConfig = request.splashScreenConfig
+      val requestedPackage = request.requestedPackage
 
       // Custom Tabs service binding and Activity launching must happen on the UI thread.
       activity.runOnUiThread {
@@ -449,69 +385,6 @@ class ExpoTwaBridgeModule : Module() {
         "message" to "PostMessage is not available in the WebView fallback. " +
           "Use fallback: \"custom-tabs\" or launch a Trusted Web Activity to use PostMessage."
       )
-    )
-  }
-
-  private fun parseDisplayMode(value: String): TrustedWebActivityDisplayMode? =
-    when (value.lowercase()) {
-      DISPLAY_MODE_IMMERSIVE -> TrustedWebActivityDisplayMode.ImmersiveMode(
-        true,
-        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-      )
-      DISPLAY_MODE_DEFAULT -> TrustedWebActivityDisplayMode.DefaultMode()
-      else -> null
-    }
-
-  private fun parseTrustedOrigins(origins: List<String>): List<String>? {
-    val result = mutableListOf<String>()
-    for (origin in origins) {
-      val normalized = parseOrigin(origin) ?: return null
-      if (!result.contains(normalized)) {
-        result.add(normalized)
-      }
-    }
-    return result
-  }
-
-  private fun parsePostMessageConfig(
-    uri: Uri,
-    options: TwaPostMessageOptionsRecord?
-  ): PostMessageConfig? {
-    if (options == null) {
-      return null
-    }
-
-    val source = when {
-      options.sourceOrigin == null -> originOf(uri) ?: return null
-      else -> parseOrigin(options.sourceOrigin!!) ?: return null
-    }
-    val target = when {
-      options.targetOrigin == null -> source
-      else -> parseOrigin(options.targetOrigin!!) ?: return null
-    }
-    return PostMessageConfig(source, target, options.autoReconnect)
-  }
-
-  private fun parseSplashScreenConfig(
-    options: TwaSplashScreenOptionsRecord?
-  ): SplashScreenConfig? {
-    if (options == null) {
-      return null
-    }
-
-    val image = options.image?.trim()?.takeIf { it.isNotEmpty() }
-
-    val backgroundColor = options.backgroundColor?.let { value ->
-      runCatching { Color.parseColor(value) }.getOrNull() ?: return null
-    }
-
-    if (image == null && backgroundColor == null) {
-      return null
-    }
-
-    return SplashScreenConfig(
-      image = image,
-      backgroundColor = backgroundColor ?: DEFAULT_SPLASH_BACKGROUND_COLOR
     )
   }
 }
