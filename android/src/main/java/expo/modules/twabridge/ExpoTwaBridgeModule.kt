@@ -1,16 +1,18 @@
 package expo.modules.twabridge
 
-import android.app.Activity
-import android.content.Intent
-import android.net.Uri
-import android.util.Log
 import androidx.browser.customtabs.CustomTabsService
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class ExpoTwaBridgeModule : Module() {
-  private var launcher: StrictTwaLauncher? = null
+  private val controller = TwaLaunchController(
+    events = object : TwaLaunchController.EventSink {
+      override fun send(name: String, body: Map<String, Any?>?) {
+        if (body == null) sendEvent(name) else sendEvent(name, body)
+      }
+    }
+  )
 
   override fun definition() = ModuleDefinition {
     Name("ExpoTwaBridge")
@@ -43,162 +45,21 @@ class ExpoTwaBridgeModule : Module() {
         return@AsyncFunction
       }
 
-      val parseResult = TwaLaunchRequestParser.parse(
+      controller.launch(
+        activity = activity,
         url = url,
         displayMode = displayMode,
         fallback = fallback,
         browserPackage = browserPackage,
         additionalTrustedOrigins = additionalTrustedOrigins,
         options = options,
-        verification = verification
+        verification = verification,
+        promise = promise
       )
-      if (parseResult is TwaLaunchRequestParseResult.Failure) {
-        promise.reject(parseResult.code, parseResult.message, null)
-        return@AsyncFunction
-      }
-
-      val request = (parseResult as TwaLaunchRequestParseResult.Success).request
-      val uri = request.uri
-      val mode = request.displayMode
-      val immersive = request.immersive
-      val fallbackPolicy = request.fallbackPolicy
-      val verificationMode = request.verificationMode
-      val trustedOrigins = request.trustedOrigins
-      val postMessageConfig = request.postMessageConfig
-      val splashScreenConfig = request.splashScreenConfig
-      val requestedPackage = request.requestedPackage
-
-      // Custom Tabs service binding and Activity launching must happen on the UI thread.
-      activity.runOnUiThread {
-        try {
-          launcher?.destroy()
-
-          val capabilities =
-            TwaProviderResolver.resolve(activity.packageManager, requestedPackage)
-          val decision = decideLaunchStrategy(capabilities, fallbackPolicy)
-          val providerPackage = capabilities.packageName
-
-          Log.i(
-            TAG,
-            "Launch request: url=$url, fallback=${fallbackPolicy.value}, " +
-              "verification=${verificationMode.value}, " +
-              "requestedPackage=$requestedPackage, resolvedProvider=$providerPackage, " +
-              "providerVersion=${providerVersionOf(activity, providerPackage)}, " +
-              "twa=${capabilities.supportsTwa}, customTabs=${capabilities.supportsCustomTabs}, " +
-              "decision=${decision.strategy}"
-          )
-
-          when (decision.strategy) {
-            LaunchStrategy.ERROR -> {
-              promise.reject(
-                decision.errorCode ?: "ERR_TWA_LAUNCH_FAILED",
-                decision.errorMessage ?: "The Trusted Web Activity could not be launched.",
-                null
-              )
-            }
-
-            LaunchStrategy.CUSTOM_TABS -> {
-              if (providerPackage == null) {
-                promise.reject(
-                  "ERR_TWA_CUSTOM_TABS_UNAVAILABLE",
-                  "No browser supporting Android Custom Tabs is installed.",
-                  null
-                )
-                return@runOnUiThread
-              }
-
-              val customTabsLauncher = StrictTwaLauncher(activity)
-              launcher = customTabsLauncher
-              customTabsLauncher.launchCustomTabs(
-                providerPackage,
-                uri,
-                postMessageConfig?.sourceOrigin,
-                postMessageConfig?.targetOrigin,
-                postMessageConfig?.autoReconnect ?: false,
-                createCallback(
-                  activity = activity,
-                  uri = uri,
-                  surface = LaunchSurface.CUSTOM_TABS,
-                  fallback = fallbackPolicy,
-                  fallbackPackage = providerPackage,
-                  postMessageConfig = postMessageConfig,
-                  promise = promise,
-                  allowFallbackFromTwa = false,
-                  immersive = immersive
-                )
-              )
-            }
-
-            LaunchStrategy.WEBVIEW -> {
-              Log.i(TAG, "Launching the WebView fallback: url=$url")
-
-              launcher = null
-              if (!launchWebViewFallback(activity, uri, immersive)) {
-                promise.reject(
-                  "ERR_TWA_FALLBACK_FAILED",
-                  "The WebView fallback could not be launched.",
-                  null
-                )
-                return@runOnUiThread
-              }
-
-              if (postMessageConfig != null) {
-                emitWebViewPostMessageUnavailable()
-              }
-              promise.resolve(LaunchSurface.WEBVIEW.mode)
-            }
-
-            LaunchStrategy.TWA -> {
-              if (providerPackage == null) {
-                promise.reject(
-                  "ERR_TWA_NO_BROWSER",
-                  "No browser supporting Trusted Web Activities is installed.",
-                  null
-                )
-                return@runOnUiThread
-              }
-
-              Log.i(TAG, "Verifying TWA relationship: provider=$providerPackage, url=$url")
-
-              val twaLauncher = StrictTwaLauncher(activity)
-              launcher = twaLauncher
-              twaLauncher.launch(
-                providerPackage,
-                uri,
-                mode,
-                trustedOrigins,
-                verificationMode,
-                splashScreenConfig,
-                postMessageConfig?.sourceOrigin,
-                postMessageConfig?.targetOrigin,
-                postMessageConfig?.autoReconnect ?: false,
-                createCallback(
-                  activity = activity,
-                  uri = uri,
-                  surface = LaunchSurface.TWA,
-                  fallback = fallbackPolicy,
-                  fallbackPackage = providerPackage,
-                  postMessageConfig = postMessageConfig,
-                  promise = promise,
-                  allowFallbackFromTwa = true,
-                  immersive = immersive
-                )
-              )
-            }
-          }
-        } catch (error: Exception) {
-          promise.reject(
-            "ERR_TWA_LAUNCH_FAILED",
-            error.message ?: "The Trusted Web Activity could not be launched.",
-            error
-          )
-        }
-      }
     }
 
     AsyncFunction("postMessage") { message: String, promise: Promise ->
-      val currentLauncher = launcher
-      if (currentLauncher == null) {
+      if (!controller.isActive) {
         promise.reject(
           "ERR_TWA_POSTMESSAGE_NOT_READY",
           "The PostMessage channel is not ready. Launch a TWA with postMessage enabled first.",
@@ -207,8 +68,7 @@ class ExpoTwaBridgeModule : Module() {
         return@AsyncFunction
       }
 
-      val result = currentLauncher.postMessage(message)
-      when (result) {
+      when (val result = controller.postMessage(message)) {
         null -> promise.reject(
           "ERR_TWA_POSTMESSAGE_NOT_READY",
           "The PostMessage channel is not ready.",
@@ -224,167 +84,11 @@ class ExpoTwaBridgeModule : Module() {
     }
 
     AsyncFunction("isPostMessageReady") {
-      launcher?.isPostMessageReady() == true
+      controller.isPostMessageReady()
     }
 
     OnDestroy {
-      launcher?.destroy()
-      launcher = null
+      controller.destroy()
     }
-  }
-
-  /**
-   * Builds the launcher callback for a surface. A fallback-eligible TWA
-   * failure is retried once with the configured fallback surface; verification
-   * failures are never retried.
-   */
-  private fun createCallback(
-    activity: Activity,
-    uri: Uri,
-    surface: LaunchSurface,
-    fallback: FallbackPolicy,
-    fallbackPackage: String?,
-    postMessageConfig: PostMessageConfig?,
-    promise: Promise,
-    allowFallbackFromTwa: Boolean,
-    immersive: Boolean
-  ): StrictTwaLauncher.Callback =
-    object : StrictTwaLauncher.Callback {
-      override fun onLaunched() {
-        promise.resolve(surface.mode)
-      }
-
-      override fun onError(
-        code: String,
-        message: String,
-        cause: Throwable?,
-        fallbackEligible: Boolean
-      ) {
-        val strategy = if (allowFallbackFromTwa) {
-          resolveFallbackStrategy(fallback, fallbackEligible)
-        } else {
-          null
-        }
-
-        val canFallbackToCustomTabs =
-          strategy == LaunchStrategy.CUSTOM_TABS && fallbackPackage != null
-        val canFallbackToWebView = strategy == LaunchStrategy.WEBVIEW
-
-        if (!canFallbackToCustomTabs && !canFallbackToWebView) {
-          promise.reject(code, message, cause)
-          return
-        }
-
-        if (canFallbackToWebView) {
-          Log.i(TAG, "$code: $message — falling back to the WebView.")
-          launcher?.destroy()
-          launcher = null
-          if (!launchWebViewFallback(activity, uri, immersive)) {
-            promise.reject(
-              "ERR_TWA_FALLBACK_FAILED",
-              "The WebView fallback could not be launched.",
-              cause
-            )
-            return
-          }
-          if (postMessageConfig != null) {
-            emitWebViewPostMessageUnavailable()
-          }
-          promise.resolve(LaunchSurface.WEBVIEW.mode)
-          return
-        }
-
-        Log.i(TAG, "$code: $message — falling back to Android Custom Tabs.")
-
-        val fallbackLauncher = StrictTwaLauncher(activity)
-        launcher = fallbackLauncher
-        fallbackLauncher.launchCustomTabs(
-          fallbackPackage!!,
-          uri,
-          postMessageConfig?.sourceOrigin,
-          postMessageConfig?.targetOrigin,
-          postMessageConfig?.autoReconnect ?: false,
-          createCallback(
-            activity = activity,
-            uri = uri,
-            surface = LaunchSurface.CUSTOM_TABS,
-            fallback = fallback,
-            fallbackPackage = fallbackPackage,
-            postMessageConfig = postMessageConfig,
-            promise = promise,
-            allowFallbackFromTwa = false,
-            immersive = immersive
-          )
-        )
-      }
-
-      override fun onNavigationEvent(signal: NavigationSignal) {
-        sendEvent("onNavigationEvent", mapOf("signal" to signal.value))
-      }
-
-      override fun onServiceDisconnected() {
-        sendEvent("onServiceDisconnected")
-      }
-
-      override fun onChannelReady() {
-        sendEvent("onChannelReady")
-      }
-
-      override fun onChannelError(code: String, message: String) {
-        sendEvent(
-          "onChannelError",
-          mapOf("code" to code, "message" to message)
-        )
-      }
-
-      override fun onChannelClosed() {
-        sendEvent("onChannelClosed")
-      }
-
-      override fun onMessage(data: String) {
-        sendEvent("onMessage", mapOf("data" to data))
-      }
-    }
-
-  /**
-   * The provider's version name for diagnostics. Browser rendering
-   * regressions are version specific, so the version belongs in the log line
-   * that also names the provider.
-   */
-  private fun providerVersionOf(context: android.content.Context, packageName: String?): String {
-    if (packageName == null) {
-      return "none"
-    }
-    return runCatching {
-      context.packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
-    }.getOrDefault("unknown")
-  }
-
-  private fun launchWebViewFallback(
-    activity: Activity,
-    uri: Uri,
-    immersive: Boolean
-  ): Boolean =
-    try {
-      val intent = Intent(activity, TwaWebViewActivity::class.java).apply {
-        putExtra(TwaWebViewActivity.EXTRA_URL, uri.toString())
-        putExtra(TwaWebViewActivity.EXTRA_IMMERSIVE, immersive)
-      }
-      activity.startActivity(intent)
-      true
-    } catch (error: Exception) {
-      Log.e(TAG, "The WebView fallback could not be launched.", error)
-      false
-    }
-
-  private fun emitWebViewPostMessageUnavailable() {
-    sendEvent(
-      "onChannelError",
-      mapOf(
-        "code" to "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "message" to "PostMessage is not available in the WebView fallback. " +
-          "Use fallback: \"custom-tabs\" or launch a Trusted Web Activity to use PostMessage."
-      )
-    )
   }
 }
