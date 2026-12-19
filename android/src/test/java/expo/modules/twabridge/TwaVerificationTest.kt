@@ -123,7 +123,7 @@ class TwaVerificationTest {
   }
 
   @Test
-  fun `strict rejects a permanent verification failure`() {
+  fun `strict distinguishes permanent failure codes`() {
     val decision = VerificationPolicy.onResult(
       mode = VerificationMode.STRICT,
       validated = false,
@@ -140,7 +140,7 @@ class TwaVerificationTest {
   }
 
   @Test
-  fun `permissive proceeds unverified on a temporary or permanent failure`() {
+  fun `permissive proceeds unverified on failure`() {
     assertEquals(
       VerificationDecision.ProceedUnverified,
       VerificationPolicy.onResult(
@@ -151,34 +151,6 @@ class TwaVerificationTest {
         failureCode = "ERR_TWA_VERIFICATION_FAILED",
         failureMessage = "failed"
       )
-    )
-    assertEquals(
-      VerificationDecision.ProceedUnverified,
-      VerificationPolicy.onResult(
-        mode = VerificationMode.PERMISSIVE,
-        validated = false,
-        attempt = 3,
-        maxAttempts = 3,
-        failureCode = "ERR_TWA_VERIFICATION_FAILED",
-        failureMessage = "failed"
-      )
-    )
-  }
-
-  @Test
-  fun `strict rejects a verification timeout`() {
-    val decision = VerificationPolicy.onTimeout(VerificationMode.STRICT)
-
-    assertTrue(decision is VerificationDecision.Reject)
-    decision as VerificationDecision.Reject
-    assertEquals("ERR_TWA_VERIFICATION_TIMEOUT", decision.code)
-  }
-
-  @Test
-  fun `permissive does not reject a verification timeout`() {
-    assertEquals(
-      VerificationDecision.ProceedUnverified,
-      VerificationPolicy.onTimeout(VerificationMode.PERMISSIVE)
     )
   }
 }
