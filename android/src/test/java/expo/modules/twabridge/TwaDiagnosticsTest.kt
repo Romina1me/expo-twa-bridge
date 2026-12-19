@@ -51,7 +51,6 @@ class TwaDiagnosticsTest {
     assertEquals("aborted", NavigationSignal.ABORTED.value)
     assertEquals("tab-shown", NavigationSignal.TAB_SHOWN.value)
     assertEquals("tab-hidden", NavigationSignal.TAB_HIDDEN.value)
-    assertEquals("first-navigation-timeout", NavigationSignal.FIRST_NAVIGATION_TIMEOUT.value)
   }
 
   @Test

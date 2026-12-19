@@ -10,8 +10,8 @@ export type TwaDisplayMode = 'default' | 'immersive';
  *   Activity. The WebView fallback has no PostMessage channel.
  * - `none`: reject with a descriptive error.
  *
- * Digital Asset Links verification failures and timeouts never use any
- * fallback, regardless of this setting.
+ * Digital Asset Links verification failures never use any fallback, regardless
+ * of this setting.
  */
 export type TwaFallbackMode = 'custom-tabs' | 'webview' | 'none';
 
@@ -105,8 +105,7 @@ export type TwaLaunchOptions = {
    *   as a verified fullscreen TWA or with browser UI. The result is reported
    *   with `verified: false`.
    * - `strict`: only launch after every requested origin passes `handle_all_urls`
-   *   verification. Failures and timeouts reject with a typed error and never
-   *   fall back.
+   *   verification. Failures reject with a typed error and never fall back.
    *
    * In both modes the URL must be an absolute HTTPS URL; an unverified origin is
    * never treated as trusted.
@@ -134,10 +133,9 @@ export type TwaLaunchOptions = {
    *   `ERR_TWA_POSTMESSAGE_UNAVAILABLE`.
    * - `none`: reject with a descriptive error.
    *
-   * Digital Asset Links verification failures and timeouts never fall back —
-   * they always reject with `ERR_TWA_VERIFICATION_FAILED` /
-   * `ERR_TWA_VERIFICATION_TIMEOUT` in `strict` mode. In `permissive` mode they
-   * do not reject the launch at all.
+   * Digital Asset Links verification failures never fall back — they always
+   * reject with `ERR_TWA_VERIFICATION_FAILED` / `ERR_TWA_VERIFICATION_UNAVAILABLE`
+   * in `strict` mode. In `permissive` mode they do not reject the launch at all.
    */
   fallback?: TwaFallbackMode;
   /**
@@ -206,10 +204,6 @@ export type TwaMessageEvent = {
  * - `failed`: the browser could not load the page.
  * - `aborted`: loading was stopped, for example by tapping a link or reloading.
  * - `tab-shown` / `tab-hidden`: the tab became visible or hidden.
- * - `first-navigation-timeout`: emitted by this module when no navigation
- *   signal arrived in time. Android cannot distinguish a slow page from one
- *   that will never paint, so this is a diagnostic and never changes the launch
- *   result.
  */
 export type TwaNavigationSignal =
   | 'started'
@@ -217,8 +211,7 @@ export type TwaNavigationSignal =
   | 'failed'
   | 'aborted'
   | 'tab-shown'
-  | 'tab-hidden'
-  | 'first-navigation-timeout';
+  | 'tab-hidden';
 
 export type TwaNavigationEvent = {
   signal: TwaNavigationSignal;

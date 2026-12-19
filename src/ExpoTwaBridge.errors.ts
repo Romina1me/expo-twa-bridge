@@ -12,7 +12,6 @@ export type TwaErrorCode =
   | 'ERR_TWA_FALLBACK_FAILED'
   | 'ERR_TWA_VERIFICATION_FAILED'
   | 'ERR_TWA_VERIFICATION_UNAVAILABLE'
-  | 'ERR_TWA_VERIFICATION_TIMEOUT'
   | 'ERR_TWA_LAUNCH_FAILED'
   | 'ERR_TWA_LAUNCH_CANCELLED'
   | 'ERR_TWA_POSTMESSAGE_INVALID_ORIGIN'
@@ -20,7 +19,6 @@ export type TwaErrorCode =
   | 'ERR_TWA_POSTMESSAGE_UNAVAILABLE'
   | 'ERR_TWA_POSTMESSAGE_NOT_READY'
   | 'ERR_TWA_POSTMESSAGE_FAILED'
-  | 'ERR_TWA_POSTMESSAGE_TIMEOUT'
   | 'ERR_TWA_UNSUPPORTED';
 
 /**
@@ -35,7 +33,7 @@ export type TwaErrorCode =
  * `ERR_TWA_CUSTOM_TABS_UNAVAILABLE` and `ERR_TWA_FALLBACK_FAILED` describe
  * browser/environment problems; with `fallback: 'custom-tabs'` or
  * `fallback: 'webview'` the launch is retried on that surface before these
- * are reported. Verification failures and timeouts never fall back.
+ * are reported. Verification failures never fall back.
  */
 export class TwaLaunchError extends Error {
   readonly code: TwaErrorCode;

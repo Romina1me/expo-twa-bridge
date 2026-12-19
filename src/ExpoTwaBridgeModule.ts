@@ -96,8 +96,8 @@ export const ExpoTwaBridge = {
    *   check and decides whether to show the URL fullscreen or with browser UI.
    *   The result is `verified: false`.
    * - `verification: 'strict'` resolves only after every requested origin
-   *   passed Digital Asset Links verification. Failures and timeouts reject and
-   *   never fall back. A strict TWA result is `verified: true`.
+   *   passed Digital Asset Links verification. Failures reject and never fall
+   *   back. A strict TWA result is `verified: true`.
    *
    * When the TWA cannot launch because of a browser or environment problem and
    * `fallback` is `'custom-tabs'` (the default), the URL is opened in Android
@@ -112,7 +112,7 @@ export const ExpoTwaBridge = {
    * same-tab navigations without another `launch()` call.
    *
    * @throws {TwaLaunchError} in `strict` mode with
-   * `ERR_TWA_VERIFICATION_FAILED` / `ERR_TWA_VERIFICATION_TIMEOUT` when the
+   * `ERR_TWA_VERIFICATION_FAILED` / `ERR_TWA_VERIFICATION_UNAVAILABLE` when the
    * website does not publish a valid `.well-known/assetlinks.json`.
    */
   async launch({
@@ -213,7 +213,7 @@ export const ExpoTwaBridge = {
 
   /**
    * Called when PostMessage channel setup fails (verification, missing
-   * service, timeout, unsupported browser).
+   * service, unsupported browser).
    */
   addChannelErrorListener(
     listener: (event: TwaChannelErrorEvent) => void
@@ -237,9 +237,6 @@ export const ExpoTwaBridge = {
    * painted, so a missing `finished` signal is the useful diagnostic: the
    * browser never completed the navigation, which is what an empty TWA window
    * looks like from the app side.
-   *
-   * `first-navigation-timeout` is emitted by this module when no signal arrived
-   * at all. It never changes the `launch()` result.
    */
   addNavigationEventListener(
     listener: (event: TwaNavigationEvent) => void

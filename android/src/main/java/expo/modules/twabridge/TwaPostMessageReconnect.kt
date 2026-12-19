@@ -29,13 +29,6 @@ internal object PostMessageReconnectPolicy {
   /**
    * Returns whether the finished navigation should reconnect instead of doing
    * nothing.
-   *
-   * Reconnecting requires an opted-in app, a settled launch and a verified
-   * origin. A channel that is already open is the normal case: the browser
-   * closed the previous port on the navigation that just finished, while the
-   * client still considers itself ready. A channel that never opened is left
-   * to the initial request, and a channel that already failed terminally is
-   * never retried.
    */
   fun shouldReconnect(state: PostMessageChannelState): Boolean =
     state.autoReconnect &&
@@ -49,23 +42,14 @@ internal object PostMessageReconnectPolicy {
 /**
  * Snapshot used to decide whether a Custom Tabs service reconnection should
  * rebuild the PostMessage channel.
- *
- * A service disconnect invalidates the browser session and its `MessagePort`.
- * Android may call `onServiceConnected` again for the same binding, and
- * discarding that callback leaves the running TWA without a native channel.
- * Recovery is only safe when the launch already settled, the channel had
- * actually been open, no terminal failure was reported, and the launcher can
- * still report the recovered channel.
  */
 internal data class PostMessageServiceRecoveryState(
-  /** A disconnect interrupted a channel that was already open. */
+  /** A disconnect interrupted a configured or active channel. */
   val channelInterrupted: Boolean,
   /** The launch settled; the TWA or Custom Tab is actually showing. */
   val launchSettled: Boolean,
   /** `sourceOrigin` and `targetOrigin` were both resolved. */
   val postMessageEnabled: Boolean,
-  /** A terminal channel failure was already reported. */
-  val channelErrored: Boolean,
   /** The launcher still has a callback to report the recovered channel to. */
   val callbackAvailable: Boolean,
   /** The launcher was destroyed and must not create new sessions. */
@@ -74,15 +58,80 @@ internal data class PostMessageServiceRecoveryState(
 
 internal object PostMessageServiceRecoveryPolicy {
 
-  /**
-   * Returns whether a reconnected Custom Tabs service should recreate the
-   * session and request a fresh channel for the page that is already showing.
-   */
   fun shouldRecover(state: PostMessageServiceRecoveryState): Boolean =
     state.channelInterrupted &&
       state.launchSettled &&
       state.postMessageEnabled &&
-      !state.channelErrored &&
       state.callbackAvailable &&
       !state.destroyed
+}
+
+/**
+ * Snapshot used when the host Activity resumes. A healthy ready channel on a
+ * live session is left alone; a disconnected service, a missing session or a
+ * failed/closed channel is rebuilt. Pending validation and channel requests
+ * are not duplicated.
+ */
+internal data class PostMessageForegroundState(
+  val launchSettled: Boolean,
+  val postMessageEnabled: Boolean,
+  val callbackAvailable: Boolean,
+  val destroyed: Boolean,
+  val serviceConnected: Boolean,
+  val sessionAvailable: Boolean,
+  val channelReady: Boolean,
+  val channelRequested: Boolean,
+  val channelErrored: Boolean,
+  val channelClosed: Boolean,
+  val validationPending: Boolean,
+  val validationFailed: Boolean,
+  val navigationFinished: Boolean,
+  val recoveryInProgress: Boolean
+)
+
+internal object PostMessageForegroundPolicy {
+
+  fun shouldRecover(state: PostMessageForegroundState): Boolean {
+    if (!state.launchSettled ||
+      !state.postMessageEnabled ||
+      !state.callbackAvailable ||
+      state.destroyed
+    ) {
+      return false
+    }
+    if (!state.sessionAvailable || !state.serviceConnected) {
+      return true
+    }
+    if (state.recoveryInProgress) {
+      return false
+    }
+
+    if (state.channelReady) {
+      return false
+    }
+
+    if (state.channelErrored || state.channelClosed || state.validationFailed) {
+      return true
+    }
+    if (state.channelRequested || state.validationPending) {
+      return false
+    }
+
+    // Nothing has been requested yet; only start once navigation has finished.
+    return state.navigationFinished
+  }
+}
+
+/** Explicit lifecycle states of the PostMessage connection. */
+internal enum class PostMessageChannelStatus {
+  DISABLED,
+  IDLE,
+  VALIDATION_PENDING,
+  VALIDATION_FAILED,
+  CHANNEL_PENDING,
+  CHANNEL_READY,
+  CHANNEL_CLOSED,
+  CHANNEL_FAILED,
+  SESSION_INVALIDATED,
+  RECOVERING
 }

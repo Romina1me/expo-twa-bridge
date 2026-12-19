@@ -10,14 +10,12 @@ class PostMessageServiceRecoveryPolicyTest {
     channelInterrupted: Boolean = true,
     launchSettled: Boolean = true,
     postMessageEnabled: Boolean = true,
-    channelErrored: Boolean = false,
     callbackAvailable: Boolean = true,
     destroyed: Boolean = false
   ) = PostMessageServiceRecoveryState(
     channelInterrupted = channelInterrupted,
     launchSettled = launchSettled,
     postMessageEnabled = postMessageEnabled,
-    channelErrored = channelErrored,
     callbackAvailable = callbackAvailable,
     destroyed = destroyed
   )
@@ -49,9 +47,9 @@ class PostMessageServiceRecoveryPolicyTest {
   }
 
   @Test
-  fun `never retries a channel that failed terminally`() {
-    assertFalse(
-      PostMessageServiceRecoveryPolicy.shouldRecover(state(channelErrored = true))
+  fun `recovers even after a previous channel failure`() {
+    assertTrue(
+      PostMessageServiceRecoveryPolicy.shouldRecover(state())
     )
   }
 

@@ -145,16 +145,16 @@ opening anything.
   result is `verified: false`, because this module did not confirm anything.
 - **`strict`** calls `validateRelationship()` with `RELATION_HANDLE_ALL_URLS`
   for the URL origin and every `additionalTrustedOrigins` entry, and only
-  launches when all of them return `validated = true`. Failures and timeouts
-  reject and never fall back.
+  launches when all of them return `validated = true`. Failures reject and never
+  fall back.
 
 Neither mode bypasses the browser. `permissive` only stops this module from
 refusing to launch. It does not make Chrome trust the origin.
 
 A browser can return a negative result on the first cold request, for example on
 the first launch right after installing, even when the file is correct. In
-`strict` mode the module makes up to three attempts, each with its own
-10-second deadline, before rejecting.
+`strict` mode the module retries a negative result up to three times before
+rejecting.
 
 ## Fallbacks
 
@@ -172,9 +172,8 @@ is not replaced by another browser. With `fallback: 'webview'` the WebView
 opens; otherwise the launch rejects with `ERR_TWA_BROWSER_UNAVAILABLE`.
 
 The Custom Tabs path does not require a browser session. If the browser refuses
-to create one or never connects (15-second timeout), the URL is still opened in
-Custom Tabs without a session, and PostMessage reports
-`ERR_TWA_POSTMESSAGE_UNAVAILABLE`.
+to create one or never connects, the URL is still opened in Custom Tabs without
+a session, and PostMessage reports `ERR_TWA_POSTMESSAGE_UNAVAILABLE`.
 
 The WebView fallback:
 
@@ -211,9 +210,9 @@ await ExpoTwaBridge.launch({
 - The image is written to `files/twa_splash/` and handed to Chrome through the
   plugin's `FileProvider`, so it works in debug and release builds.
 
-The splash never blocks a verified launch. If preparation takes longer than
-10 seconds, it is skipped. If the browser does not support TWA splash screens,
-the launch continues without one and no error is thrown.
+The splash never blocks a verified launch. If preparation fails, the image is
+skipped. If the browser does not support TWA splash screens, the launch
+continues without one and no error is thrown.
 
 Chrome only creates the splash view once it has received an image, so a
 `backgroundColor`-only splash is sent as a 1x1 bitmap of that color. That keeps
@@ -231,8 +230,7 @@ The channel is requested only after all three of these happen:
 2. `onNavigationEvent(NAVIGATION_FINISHED)` fired, and
 3. `validateRelationship(RELATION_USE_AS_ORIGIN, sourceOrigin)` returned `true`.
 
-A 25-second timeout produces `ERR_TWA_POSTMESSAGE_TIMEOUT`. Channel problems are
-reported as events and do not close the TWA.
+Channel problems are reported as events and do not close the TWA.
 
 Messages are raw strings, so wrap structured data yourself:
 
@@ -328,7 +326,7 @@ the module exposes the browser's navigation signals separately:
 const subscriptions = [
   ExpoTwaBridge.addNavigationEventListener(({ signal }) => {
     // 'started' | 'finished' | 'failed' | 'aborted'
-    // 'tab-shown' | 'tab-hidden' | 'first-navigation-timeout'
+    // 'tab-shown' | 'tab-hidden'
     console.log('navigation:', signal);
   }),
   ExpoTwaBridge.addServiceDisconnectedListener(() => {
@@ -341,10 +339,10 @@ const subscriptions = [
 signal: Android cannot tell whether the web content actually painted, so this
 module never claims that a page is visible.
 
-A TWA that opens onto an empty screen usually reports no navigation at all. When
-no signal arrives within 12 seconds the module emits `first-navigation-timeout`,
-which is the useful signal for that failure mode. It is a diagnostic only and
-never changes the `launch()` result.
+A TWA that opens onto an empty screen usually reports no navigation at all.
+Absence of navigation events is the useful signal for that failure mode; the
+module does not emit a synthetic timeout event and never changes the `launch()`
+result based on navigation timing.
 
 ### Page side
 
@@ -438,7 +436,6 @@ Failures throw `TwaLaunchError` with a `code`.
 | `ERR_TWA_FALLBACK_FAILED` | The Custom Tabs or WebView fallback could not be launched. |
 | `ERR_TWA_VERIFICATION_FAILED` | `strict`: verification failed for an origin. |
 | `ERR_TWA_VERIFICATION_UNAVAILABLE` | `strict`: the browser rejected the verification request. |
-| `ERR_TWA_VERIFICATION_TIMEOUT` | `strict`: verification did not finish in time. |
 | `ERR_TWA_LAUNCH_FAILED` | Session setup or the launch itself failed. |
 | `ERR_TWA_LAUNCH_CANCELLED` | A launch was still in flight when another launch started or the module was destroyed. The earlier `launch()` rejects with this instead of never settling. |
 | `ERR_TWA_POSTMESSAGE_INVALID_ORIGIN` | A PostMessage origin is invalid. |
@@ -446,7 +443,6 @@ Failures throw `TwaLaunchError` with a `code`.
 | `ERR_TWA_POSTMESSAGE_UNAVAILABLE` | Browser rejected the channel, or the surface has none. |
 | `ERR_TWA_POSTMESSAGE_NOT_READY` | Sent before the channel was ready, or no channel. |
 | `ERR_TWA_POSTMESSAGE_FAILED` | The browser rejected the message. |
-| `ERR_TWA_POSTMESSAGE_TIMEOUT` | The channel did not become ready in time. |
 | `ERR_TWA_UNSUPPORTED` | Called on a platform other than Android. |
 
 ## Troubleshooting verification
@@ -458,7 +454,7 @@ quickest way to see it while debugging.
 ### Physical-device checklist
 
 The TWA is rendered by the browser, so these have to be run on hardware. Run the
-list on each Android version you support (13, 14, 15, 16), and on at least one
+list on each Android version you support (for example 13 through 17), and on at least one
 device from a memory-aggressive OEM (for example Samsung) as well as a Pixel.
 
 Install the app, then for each row launch from a cold start (force-stop the app
@@ -544,8 +540,8 @@ Common causes:
   mean the page loaded, and nothing on Android reliably reports that the page
   rendered. Use `addNavigationEventListener` to observe loading.
 - Android cannot detect a page that loads but paints nothing, and neither can
-  this module. If the browser reports no navigation at all, that is reported as
-  `first-navigation-timeout`; a slow page and a blank page look identical.
+  this module. If the browser reports no navigation at all, a slow page and a
+  blank page look identical.
 - Browsers render the page, so browser regressions affect the TWA independently
   of this module. Check `providerVersion` in the `ExpoTwaBridge` logs before
   attributing an empty TWA to the app.

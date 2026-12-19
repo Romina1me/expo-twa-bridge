@@ -4,67 +4,100 @@ import android.util.Log
 import androidx.browser.customtabs.CustomTabsClient
 
 /**
- * Handles an `onServiceConnected` that arrives after the launch settled. The
- * only useful case is a reconnect that follows a disconnect which closed an
- * open PostMessage channel; rebuilding the session is what makes the TWA
- * usable again without a relaunch.
+ * Restores the PostMessage channel when the Custom Tabs service reconnects or
+ * the host Activity returns to the foreground. Recovery is event-driven and
+ * does not tear down a healthy binding or channel.
  */
 internal class TwaServiceReconnectCoordinator(
   private val browserConnection: TwaBrowserConnection,
   private val postMessageChannel: TwaPostMessageChannel
 ) {
   fun handle(client: CustomTabsClient) {
+    if (browserConnection.session != null) {
+      // A reconnect while a live session exists is a duplicate callback; do not
+      // tear down the working session or create another channel.
+      Log.i(TAG, "The service connected again after launch; keeping the active session.")
+      return
+    }
+    if (client !== browserConnection.client) {
+      Log.i(TAG, "Ignoring a reconnect for a replaced browser client.")
+      return
+    }
+    if (postMessageChannel.shouldRecoverSessionAfterDisconnect() ||
+      postMessageChannel.markServiceRecoveryNeeded()
+    ) {
+      recoverPostMessageSession(client)
+    } else {
+      Log.i(
+        TAG,
+        "The service connected after launch without requiring session recovery."
+      )
+    }
+  }
+
+  fun onForeground() {
+    // Do not restart a binding that is already waiting for Android's callback.
+    if (browserConnection.isBinding) {
+      return
+    }
+    val sessionAvailable = browserConnection.session != null
+    val connected = browserConnection.isServiceConnected
+    if (!postMessageChannel.needsForegroundRecovery(
+        serviceConnected = connected,
+        sessionAvailable = sessionAvailable
+      )
+    ) {
+      return
+    }
+
+    Log.i(
+      TAG,
+      "PostMessage channel is not healthy on resume " +
+        "(status=${postMessageChannel.status()}); restoring it."
+    )
+
     when {
-      postMessageChannel.isRecoveryInProgress() -> Log.i(
-        TAG,
-        "The Custom Tabs service connected again while a channel recovery is in " +
-          "progress; ignoring the duplicate callback."
-      )
-      postMessageChannel.shouldRecoverSessionAfterDisconnect() -> {
-        recoverPostMessageSession(client)
+      connected && browserConnection.client != null -> {
+        postMessageChannel.markServiceRecoveryNeeded()
+        recoverPostMessageSession(browserConnection.client!!)
       }
-      // A reconnect while a live session already exists is a duplicate
-      // callback; unbinding here would tear down the working channel.
-      browserConnection.session != null -> Log.i(
-        TAG,
-        "The Custom Tabs service connected again after the launch settled; " +
-          "keeping the active session."
-      )
       else -> {
-        Log.i(TAG, "The service connected after the launch settled; unbinding.")
-        browserConnection.unbind()
+        postMessageChannel.markServiceRecoveryNeeded()
+        browserConnection.rebind()
       }
     }
   }
 
   /**
    * Rebuilds the session and requests a fresh PostMessage channel for the page
-   * that is already showing. The new session has to re-validate
-   * `use_as_origin`; its result drives the channel request, so
-   * `onChannelReady` is only emitted once the browser delivers the new port.
+   * already showing. The new session re-validates `use_as_origin`; a valid
+   * result requests the channel immediately without waiting for a replayed
+   * `NAVIGATION_FINISHED`.
    */
   private fun recoverPostMessageSession(client: CustomTabsClient) {
-    Log.i(TAG, "Custom Tabs service reconnected; restoring the PostMessage channel.")
-
+    Log.i(TAG, "Restoring the PostMessage channel on the connected service.")
+    if (!postMessageChannel.beginRecovery()) {
+      Log.w(TAG, "The PostMessage channel cannot be recovered for this launch.")
+      return
+    }
     browserConnection.clearSession()
-    postMessageChannel.beginRecovery()
 
-    try {
-      // warmup() is required before validating a relationship on a fresh
-      // session; the result is only a hint and does not gate the recovery.
-      val warmed = runCatching { client.warmup(0) }.getOrDefault(false)
-      Log.i(TAG, "Custom Tabs warmup requested after reconnect: accepted=$warmed")
-      browserConnection.createSession(client, attempt = 1, recovering = true) { newSession ->
-        // Recovery stays in progress until the new channel is actually ready,
-        // so a disconnect in between is retried on the next reconnect.
-        postMessageChannel.submitValidation(newSession)
-      }
-    } catch (error: Exception) {
+    val warmed = runCatching { client.warmup(0) }.getOrDefault(false)
+    Log.i(TAG, "Custom Tabs warmup requested during recovery: accepted=$warmed")
+
+    val newSession = browserConnection.createSession(client) { session ->
+      postMessageChannel.submitValidation(session)
+    }
+    if (newSession == null) {
       postMessageChannel.recoveryFailed(
-        error.message
-          ?: "The browser reconnected but the PostMessage channel could not be restored.",
-        error
+        "The browser reconnected but could not create a session to restore the " +
+          "PostMessage channel.",
+        null
       )
     }
+  }
+
+  private companion object {
+    const val TAG = "ExpoTwaBridge"
   }
 }
