@@ -80,6 +80,11 @@ internal class TwaLaunchController(
 
   fun isPostMessageReady(): Boolean = launcher?.isPostMessageReady() == true
 
+  /** Re-checks the active PostMessage connection after the Activity resumes. */
+  fun onForeground() {
+    launcher?.onForeground()
+  }
+
   /** Releases the active launcher, rejecting any launch that has not settled. */
   fun destroy() {
     launcher?.destroy()
@@ -231,6 +236,7 @@ internal class TwaLaunchController(
 
         Log.i(TAG, "$code: $message — falling back to Android Custom Tabs.")
 
+        launcher?.destroy()
         val fallbackLauncher = StrictTwaLauncher(activity)
         launcher = fallbackLauncher
         fallbackLauncher.launchCustomTabs(

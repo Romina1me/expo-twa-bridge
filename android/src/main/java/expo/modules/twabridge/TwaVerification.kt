@@ -4,7 +4,7 @@ package expo.modules.twabridge
  * How the module treats Digital Asset Links verification before a TWA launch.
  *
  * - [STRICT]: the launch only proceeds after every requested origin passed
- *   `handle_all_urls` verification. Failures and timeouts reject.
+ *   `handle_all_urls` verification. Failures reject.
  * - [PERMISSIVE]: the TWA intent is launched without the pre-check gate; the
  *   browser still verifies the origin itself and decides whether to show the
  *   URL as a verified TWA or with browser UI.
@@ -56,13 +56,5 @@ internal object VerificationPolicy {
     mode == VerificationMode.PERMISSIVE -> VerificationDecision.ProceedUnverified
     attempt < maxAttempts -> VerificationDecision.Retry
     else -> VerificationDecision.Reject(failureCode, failureMessage)
-  }
-
-  fun onTimeout(mode: VerificationMode): VerificationDecision = when (mode) {
-    VerificationMode.STRICT -> VerificationDecision.Reject(
-      "ERR_TWA_VERIFICATION_TIMEOUT",
-      "Digital Asset Links verification timed out."
-    )
-    VerificationMode.PERMISSIVE -> VerificationDecision.ProceedUnverified
   }
 }

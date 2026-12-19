@@ -2,20 +2,20 @@ package expo.modules.twabridge
 
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsService
 import androidx.browser.customtabs.CustomTabsSession
 
 /**
  * Owns the PostMessage channel state and its lifecycle: origin validation,
- * channel requests, navigation-driven reconnects and service-recovery.
+ * channel requests, navigation-driven reconnects and service recovery.
  *
- * The browser session itself belongs to the connection; this class only reads
- * it through [sessionProvider] and reports events through [callbackProvider].
+ * All transitions are event-driven. There are no channel timeout or grace
+ * timers: a channel is requested when validation and navigation (or a recovery
+ * session) say it is safe to request one, and readiness is reported only by the
+ * browser's `onMessageChannelReady` callback.
  */
 internal class TwaPostMessageChannel(
-  private val handler: Handler,
   private val sessionProvider: () -> CustomTabsSession?,
   private val callbackProvider: () -> StrictTwaLauncher.Callback?,
   private val launchSettledProvider: () -> Boolean,
@@ -24,6 +24,7 @@ internal class TwaPostMessageChannel(
   private var sourceOrigin: String? = null
   private var targetOrigin: String? = null
   private var autoReconnect = false
+  private var validationRequested = false
   private var validationComplete = false
   private var validated = false
   private var navigationFinished = false
@@ -33,29 +34,25 @@ internal class TwaPostMessageChannel(
   private var channelClosedEmitted = false
 
   /**
-   * Set when a service disconnect interrupts a channel that was already open,
-   * so the next `onServiceConnected` can rebuild the session instead of being
-   * discarded.
+   * A disconnect in the gap after a navigation closed the old port must not
+   * report the same channel as closed twice. The flag clears only once a fresh
+   * channel becomes ready.
+   */
+  private var channelCloseReportedUntilReady = false
+
+  /**
+   * Set when a disconnect, failed validation or foreground check leaves the
+   * channel in a state the next reconnect or resume should rebuild.
    */
   private var pendingServiceRecovery = false
   private var sessionRecoveryInProgress = false
 
-  private val channelTimeoutRunnable = Runnable {
-    emitChannelError(
-      "ERR_TWA_POSTMESSAGE_TIMEOUT",
-      "The PostMessage channel was not ready within ${CHANNEL_TIMEOUT_MS / 1000} seconds. " +
-        "Check that the origin has the use_as_origin Digital Asset Links relation, the " +
-        "PostMessageService is declared, and Chrome 115+ is used.",
-      null
-    )
-  }
-
   /** Resets every channel fact for a new launch. Never reports events. */
   fun reset(sourceOrigin: String?, targetOrigin: String?, autoReconnect: Boolean) {
-    handler.removeCallbacks(channelTimeoutRunnable)
     this.sourceOrigin = sourceOrigin
     this.targetOrigin = targetOrigin
     this.autoReconnect = autoReconnect
+    validationRequested = false
     validationComplete = false
     validated = false
     navigationFinished = false
@@ -63,6 +60,7 @@ internal class TwaPostMessageChannel(
     channelReady = false
     channelErrorEmitted = false
     channelClosedEmitted = false
+    channelCloseReportedUntilReady = false
     pendingServiceRecovery = false
     sessionRecoveryInProgress = false
   }
@@ -72,6 +70,19 @@ internal class TwaPostMessageChannel(
   fun isReady(): Boolean = channelReady && !channelClosedEmitted
 
   fun isRecoveryInProgress(): Boolean = sessionRecoveryInProgress
+
+  fun status(): PostMessageChannelStatus = when {
+    !isEnabled() -> PostMessageChannelStatus.DISABLED
+    sessionRecoveryInProgress -> PostMessageChannelStatus.RECOVERING
+    pendingServiceRecovery -> PostMessageChannelStatus.SESSION_INVALIDATED
+    isReady() -> PostMessageChannelStatus.CHANNEL_READY
+    validationComplete && !validated -> PostMessageChannelStatus.VALIDATION_FAILED
+    channelErrorEmitted -> PostMessageChannelStatus.CHANNEL_FAILED
+    channelRequested -> PostMessageChannelStatus.CHANNEL_PENDING
+    channelClosedEmitted -> PostMessageChannelStatus.CHANNEL_CLOSED
+    validationRequested && !validationComplete -> PostMessageChannelStatus.VALIDATION_PENDING
+    else -> PostMessageChannelStatus.IDLE
+  }
 
   /** Sends a message through the existing session, or null when not ready. */
   fun postMessage(message: String): Int? {
@@ -83,16 +94,26 @@ internal class TwaPostMessageChannel(
   }
 
   fun submitValidation(currentSession: CustomTabsSession) {
-    if (!isEnabled()) {
+    if (!isEnabled() || validationRequested || validationComplete) {
       return
     }
     val sourceOrigin = sourceOrigin ?: return
-    val submitted = currentSession.validateRelationship(
-      CustomTabsService.RELATION_USE_AS_ORIGIN,
-      Uri.parse(sourceOrigin),
-      null
-    )
-    if (!submitted) {
+    validationRequested = true
+    val submitted = try {
+      currentSession.validateRelationship(
+        CustomTabsService.RELATION_USE_AS_ORIGIN,
+        Uri.parse(sourceOrigin),
+        null
+      )
+    } catch (error: Exception) {
+      emitChannelError(
+        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+        error.message ?: "The browser rejected PostMessage origin validation for $sourceOrigin.",
+        error
+      )
+      false
+    }
+    if (!submitted && !channelErrorEmitted) {
       emitChannelError(
         "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
         "The browser rejected PostMessage origin validation for $sourceOrigin.",
@@ -112,6 +133,7 @@ internal class TwaPostMessageChannel(
     Log.i(TAG, "PostMessage use_as_origin result for $origin: validated=$validated")
 
     if (!validated) {
+      pendingServiceRecovery = false
       emitChannelError(
         "ERR_TWA_POSTMESSAGE_VERIFICATION_FAILED",
         "Digital Asset Links verification failed for $origin with the " +
@@ -126,11 +148,43 @@ internal class TwaPostMessageChannel(
 
   fun onNavigationFinished() {
     navigationFinished = true
+    val currentSession = sessionProvider()
+    if (isEnabled() && currentSession != null && !validated && channelErrorEmitted) {
+      // A later navigation is a fresh opportunity to validate the origin. The
+      // previous failure is not terminal; reset it and try once on the current
+      // session instead of waiting for a foreground event.
+      validationRequested = false
+      validationComplete = false
+      validated = false
+      channelErrorEmitted = false
+      submitValidation(currentSession)
+      return
+    }
+    if (isEnabled() &&
+      currentSession != null &&
+      validated &&
+      channelErrorEmitted &&
+      !channelRequested &&
+      !channelReady
+    ) {
+      // Validation succeeded earlier but the channel request failed. A new
+      // navigation re-arms the request once, without creating a new session.
+      channelErrorEmitted = false
+      channelClosedEmitted = false
+      maybeRequestChannel()
+      return
+    }
     if (shouldReconnect()) {
       reconnectChannel()
     } else {
       maybeRequestChannel()
     }
+  }
+
+  /** Called once the launch has settled so a previously completed validation
+   * can request its channel without waiting for another navigation event. */
+  fun onLaunchSettled() {
+    maybeRequestChannel()
   }
 
   fun onMessageChannelReady() {
@@ -144,8 +198,9 @@ internal class TwaPostMessageChannel(
       return
     }
 
-    handler.removeCallbacks(channelTimeoutRunnable)
+    channelCloseReportedUntilReady = false
     channelReady = true
+    pendingServiceRecovery = false
     sessionRecoveryInProgress = false
     Log.i(TAG, "PostMessage channel ready.")
     callbackProvider()?.onChannelReady()
@@ -161,30 +216,31 @@ internal class TwaPostMessageChannel(
   }
 
   /**
-   * Reports the disconnect and records whether the channel is worth rebuilding
-   * when the Custom Tabs service reconnects.
+   * Marks the channel for recovery without reporting it as closed. The
+   * browser session is gone, but the app-level channel is restored silently
+   * when the service reconnects or the host returns to the foreground.
    */
   fun onServiceDisconnected() {
-    val channelWasReady = channelReady
-    val recoveryWasInProgress = sessionRecoveryInProgress
+    val hadChannelState = channelReady ||
+      channelRequested ||
+      validationRequested ||
+      validationComplete ||
+      channelErrorEmitted ||
+      channelClosedEmitted
     channelReady = false
-    // A disconnect during recovery cancels that attempt. Its pending retry
-    // must not create a session on the dead client, but the intent is kept
-    // so the next reconnect can try again.
     sessionRecoveryInProgress = false
     callbackProvider()?.onServiceDisconnected()
-    emitChannelClosed()
 
-    // Only an already-open channel (or a recovery that was interrupted
-    // before it became ready) is worth rebuilding: the initial request
-    // belongs to the launch path, and a terminal error must not be retried.
-    pendingServiceRecovery =
-      (channelWasReady || recoveryWasInProgress) && !channelErrorEmitted
+    pendingServiceRecovery = isEnabled() &&
+      !destroyedProvider() &&
+      callbackProvider() != null &&
+      launchSettledProvider() &&
+      (hadChannelState || navigationFinished)
     if (pendingServiceRecovery) {
       Log.i(
         TAG,
         "The PostMessage channel was interrupted by the disconnect; it will be " +
-          "restored if the Custom Tabs service reconnects."
+          "restored on the next service connection."
       )
     }
   }
@@ -195,43 +251,85 @@ internal class TwaPostMessageChannel(
         channelInterrupted = pendingServiceRecovery,
         launchSettled = launchSettledProvider(),
         postMessageEnabled = isEnabled(),
-        channelErrored = channelErrorEmitted,
         callbackAvailable = callbackProvider() != null,
         destroyed = destroyedProvider()
       )
     )
 
   /**
-   * Clears the channel state that belonged to the disconnected session while
-   * keeping the page-level facts (`navigationFinished`, the verified origins).
-   * `channelClosedEmitted` is reset silently: the app already saw
-   * `onChannelClosed` when the service disconnected.
+   * Records that a live session/service is no longer usable and asks the next
+   * service connection to rebuild it.
    */
-  fun beginRecovery() {
+  fun markServiceRecoveryNeeded(): Boolean {
+    if (!isEnabled() ||
+      destroyedProvider() ||
+      !launchSettledProvider() ||
+      callbackProvider() == null
+    ) {
+      return false
+    }
+    pendingServiceRecovery = true
+    return true
+  }
+
+  fun needsForegroundRecovery(
+    serviceConnected: Boolean,
+    sessionAvailable: Boolean
+  ): Boolean =
+    PostMessageForegroundPolicy.shouldRecover(
+      PostMessageForegroundState(
+        launchSettled = launchSettledProvider(),
+        postMessageEnabled = isEnabled(),
+        callbackAvailable = callbackProvider() != null,
+        destroyed = destroyedProvider(),
+        serviceConnected = serviceConnected,
+        sessionAvailable = sessionAvailable,
+        channelReady = isReady(),
+        channelRequested = channelRequested,
+        channelErrored = channelErrorEmitted,
+        channelClosed = channelClosedEmitted && !channelErrorEmitted,
+        validationPending = validationRequested && !validationComplete,
+        validationFailed = validationComplete && !validated,
+        navigationFinished = navigationFinished,
+        recoveryInProgress = sessionRecoveryInProgress
+      )
+    )
+
+  /**
+   * Clears the channel state that belonged to the disconnected session while
+   * keeping page-level facts (`navigationFinished`). Every failure latch is
+   * cleared because the new attempt gets a fresh session and validation result.
+   */
+  fun beginRecovery(): Boolean {
+    if (!isEnabled() || destroyedProvider() || !launchSettledProvider()) {
+      return false
+    }
     pendingServiceRecovery = false
     sessionRecoveryInProgress = true
-
-    handler.removeCallbacks(channelTimeoutRunnable)
     channelReady = false
     channelRequested = false
     channelClosedEmitted = false
+    channelErrorEmitted = false
+    validationRequested = false
     validationComplete = false
     validated = false
-    armTimeout()
+    return true
   }
 
   fun recoveryFailed(message: String, cause: Throwable?) {
     sessionRecoveryInProgress = false
-    emitChannelError("ERR_TWA_POSTMESSAGE_UNAVAILABLE", message, cause)
-  }
-
-  /** Schedules the channel readiness deadline after the launch settled. */
-  fun armTimeout() {
-    handler.postDelayed(channelTimeoutRunnable, CHANNEL_TIMEOUT_MS)
-  }
-
-  fun cancelTimeout() {
-    handler.removeCallbacks(channelTimeoutRunnable)
+    if (!isEnabled()) {
+      pendingServiceRecovery = false
+      return
+    }
+    if (!channelErrorEmitted) {
+      // A navigation close is separate from a failed recovery.
+      channelClosedEmitted = false
+      emitChannelError("ERR_TWA_POSTMESSAGE_UNAVAILABLE", message, cause)
+    }
+    pendingServiceRecovery = !destroyedProvider() &&
+      callbackProvider() != null &&
+      launchSettledProvider()
   }
 
   /**
@@ -242,7 +340,6 @@ internal class TwaPostMessageChannel(
     val wasChannelActive = isEnabled() && (channelReady || channelRequested)
     pendingServiceRecovery = false
     sessionRecoveryInProgress = false
-    handler.removeCallbacks(channelTimeoutRunnable)
     channelReady = false
     return wasChannelActive
   }
@@ -253,36 +350,27 @@ internal class TwaPostMessageChannel(
     }
     channelErrorEmitted = true
     sessionRecoveryInProgress = false
-    handler.removeCallbacks(channelTimeoutRunnable)
     Log.w(TAG, "$code: $message", cause)
     callbackProvider()?.onChannelError(code, message)
   }
 
   fun emitChannelClosed() {
-    // Any close path invalidates the pending readiness deadline, even when no
-    // channel event has to be reported.
-    handler.removeCallbacks(channelTimeoutRunnable)
-    if (channelClosedEmitted || channelErrorEmitted) {
+    if (
+      channelClosedEmitted ||
+      channelErrorEmitted ||
+      channelCloseReportedUntilReady
+    ) {
       return
     }
     if (!channelReady && !channelRequested) {
       return
     }
     channelClosedEmitted = true
+    channelCloseReportedUntilReady = true
     Log.i(TAG, "PostMessage channel closed.")
     callbackProvider()?.onChannelClosed()
   }
 
-  /**
-   * Returns whether the finished navigation should re-open a channel that the
-   * browser closed on a previous document.
-   *
-   * Chrome closes the channel whenever the page commits a cross-document
-   * navigation and expects the client to request a new one for the new
-   * document. Only re-request when the channel was previously open and no
-   * terminal failure was reported, so a rejected channel is never retried and
-   * a healthy channel is never torn down by an unrelated navigation event.
-   */
   private fun shouldReconnect(): Boolean =
     PostMessageReconnectPolicy.shouldReconnect(
       PostMessageChannelState(
@@ -297,12 +385,8 @@ internal class TwaPostMessageChannel(
 
   /**
    * Re-requests the PostMessage channel for the document loaded by the
-   * navigation that just finished.
-   *
-   * The browser discards the old port on the new document, so the page gets a
-   * fresh `MessagePort` and a new `onChannelReady`. `onChannelClosed` is
-   * emitted first so apps can observe the gap instead of writing into a dead
-   * channel.
+   * navigation that just finished. The browser discarded the old port, so
+   * `onChannelClosed` is reported before the new `onChannelReady`.
    */
   private fun reconnectChannel() {
     if (!shouldReconnect()) {
@@ -310,53 +394,12 @@ internal class TwaPostMessageChannel(
       return
     }
 
-    val currentSession = sessionProvider() ?: return
-    val sourceOrigin = sourceOrigin ?: return
-    val targetOrigin = targetOrigin ?: return
-
     Log.i(TAG, "PostMessage channel closed by navigation; reconnecting.")
-
-    // Report the old channel as closed, then re-arm the latches so the new
-    // channel can become ready. This is not a terminal state: the flags below
-    // are cleared again so `onMessageChannelReady` is accepted for the new
-    // document.
     emitChannelClosed()
     channelReady = false
     channelRequested = false
     channelClosedEmitted = false
-
-    handler.removeCallbacks(channelTimeoutRunnable)
-    armTimeout()
-
-    channelRequested = true
-
-    val accepted = try {
-      currentSession.requestPostMessageChannel(
-        Uri.parse(sourceOrigin),
-        Uri.parse(targetOrigin),
-        Bundle()
-      )
-    } catch (error: Exception) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        error.message ?: "The browser rejected the PostMessage channel request.",
-        error
-      )
-      return
-    }
-
-    if (!accepted) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "The browser rejected the PostMessage channel request while reconnecting. " +
-          "Ensure androidx.browser.customtabs.PostMessageService is declared and the browser " +
-          "supports TWA PostMessage (Chrome 115+).",
-        null
-      )
-      return
-    }
-
-    Log.i(TAG, "Re-requested PostMessage channel: source=$sourceOrigin target=$targetOrigin")
+    requestChannel()
   }
 
   private fun maybeRequestChannel() {
@@ -369,16 +412,21 @@ internal class TwaPostMessageChannel(
     ) {
       return
     }
-    if (!isEnabled() || !validated || !navigationFinished) {
+    if (!isEnabled() || !validated) {
       return
     }
+    if (!navigationFinished && !sessionRecoveryInProgress) {
+      return
+    }
+    requestChannel()
+  }
 
+  private fun requestChannel() {
     val currentSession = sessionProvider() ?: return
     val sourceOrigin = sourceOrigin ?: return
     val targetOrigin = targetOrigin ?: return
 
     channelRequested = true
-
     val accepted = try {
       currentSession.requestPostMessageChannel(
         Uri.parse(sourceOrigin),
@@ -386,6 +434,7 @@ internal class TwaPostMessageChannel(
         Bundle()
       )
     } catch (error: Exception) {
+      channelRequested = false
       emitChannelError(
         "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
         error.message ?: "The browser rejected the PostMessage channel request.",
@@ -395,6 +444,7 @@ internal class TwaPostMessageChannel(
     }
 
     if (!accepted) {
+      channelRequested = false
       emitChannelError(
         "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
         "The browser rejected the PostMessage channel request. Ensure " +
@@ -405,10 +455,14 @@ internal class TwaPostMessageChannel(
       return
     }
 
-    Log.i(TAG, "Requested PostMessage channel: source=$sourceOrigin target=$targetOrigin")
+    Log.i(
+      TAG,
+      "Requested PostMessage channel: source=$sourceOrigin target=$targetOrigin" +
+        if (sessionRecoveryInProgress) " (recovery)" else ""
+    )
   }
 
   private companion object {
-    const val CHANNEL_TIMEOUT_MS = 25_000L
+    const val TAG = "ExpoTwaBridge"
   }
 }

@@ -87,6 +87,10 @@ class ExpoTwaBridgeModule : Module() {
       controller.isPostMessageReady()
     }
 
+    OnActivityEntersForeground {
+      controller.onForeground()
+    }
+
     OnDestroy {
       controller.destroy()
     }

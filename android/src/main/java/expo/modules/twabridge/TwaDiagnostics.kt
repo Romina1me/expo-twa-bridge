@@ -17,15 +17,7 @@ internal enum class NavigationSignal(val value: String) {
   FAILED("failed"),
   ABORTED("aborted"),
   TAB_SHOWN("tab-shown"),
-  TAB_HIDDEN("tab-hidden"),
-
-  /**
-   * Emitted by this module, never by the browser: the Trusted Web Activity was
-   * started but no navigation callback arrived in time. This is the closest
-   * native signal to "the page never started loading". It is reported, never
-   * acted upon.
-   */
-  FIRST_NAVIGATION_TIMEOUT("first-navigation-timeout");
+  TAB_HIDDEN("tab-hidden");
 
   companion object {
     /** Maps a [CustomTabsCallback] navigation event, or null for unknown values. */

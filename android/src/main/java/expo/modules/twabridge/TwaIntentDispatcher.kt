@@ -11,7 +11,7 @@ import androidx.browser.trusted.TrustedWebActivityIntentBuilder
 /**
  * Builds and dispatches the browser intents used by the launcher.
  *
- * State transitions, callbacks, logging and timeout scheduling stay in
+ * State transitions, callbacks and logging stay in
  * [StrictTwaLauncher]; this class only constructs and launches intents.
  */
 internal class TwaIntentDispatcher(private val activity: Activity) {
