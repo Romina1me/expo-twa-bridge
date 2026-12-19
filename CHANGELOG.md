@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.5 (2026-12-19)
+
+- Rework the Android TWA and Custom Tabs lifecycle to be event-driven, removing
+  arbitrary lifecycle timeouts while keeping bounded verification retries.
+- Make PostMessage recovery resilient: failed validation can retry on later
+  navigation, foreground resume or service reconnect; successful validation
+  requests the channel once launch settles; failed or closed channels no longer
+  leave the session permanently unusable.
+- Keep the Custom Tabs binding across transient disconnects, retry a dead
+  binding once, and recover disconnected bindings when the app returns to the
+  foreground.
+- Ignore stale service, session, navigation, verification and splash callbacks,
+  and avoid duplicate sessions or channels from repeated lifecycle events.
+- Destroy superseded launchers before fallback or a new launch.
+- Remove `first-navigation-timeout`, `ERR_TWA_VERIFICATION_TIMEOUT` and
+  `ERR_TWA_POSTMESSAGE_TIMEOUT` from the public types and docs.
+
 ## 0.1.4 (2026-12-10)
 
 - Recover the PostMessage channel when Android reconnects the Custom Tabs
