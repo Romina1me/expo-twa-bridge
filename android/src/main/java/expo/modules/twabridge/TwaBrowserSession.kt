@@ -6,6 +6,8 @@ import androidx.browser.customtabs.CustomTabsCallback
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsService
 import androidx.browser.customtabs.CustomTabsSession
+import java.util.Random
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Owns the current Custom Tabs session and the generation that discards
@@ -79,18 +81,40 @@ internal class TwaBrowserSession(
     }
 
   companion object {
-    // Stable id used by android-browser-helper's TwaLauncher so the browser can
-    // restore session state across process restarts.
-    const val SESSION_ID = 96375
+    /**
+     * Chrome keys a session with a PendingIntent id across app process
+     * restarts and, when the id matches an existing session, keeps the old
+     * PostMessageServiceConnection. Its callback binder died with the previous
+     * process, so onMessageChannelReady is delivered to a dead binder and the
+     * newly launched page never receives the ready announcement. Use an
+     * id-less session so every launch gets fresh session and PostMessage
+     * state. If the browser refuses that, fall back to a unique id per request
+     * instead of reusing a fixed one.
+     */
+    private val nextFallbackSessionId = AtomicInteger(
+      Random().nextInt(Int.MAX_VALUE - 2) + 1
+    )
 
     fun requestSessionCompat(
       client: CustomTabsClient,
       callback: CustomTabsCallback
-    ): CustomTabsSession? {
-      runCatching { client.newSession(callback, SESSION_ID) }
-        .getOrNull()
-        ?.let { return it }
-      return runCatching { client.newSession(callback) }.getOrNull()
+    ): CustomTabsSession? = createSessionCompat(
+      newSessionWithoutId = { client.newSession(callback) },
+      newSessionWithId = { sessionId -> client.newSession(callback, sessionId) }
+    )
+
+    internal fun <T : Any> createSessionCompat(
+      newSessionWithoutId: () -> T?,
+      newSessionWithId: (Int) -> T?,
+      nextSessionId: () -> Int = { nextFallbackSessionId.getAndIncrement() }
+    ): T? {
+      val primary = runCatching { newSessionWithoutId() }.getOrNull()
+      if (primary != null) return primary
+
+      val sessionId = nextSessionId()
+      if (sessionId <= 0) return null
+
+      return runCatching { newSessionWithId(sessionId) }.getOrNull()
     }
   }
 }
