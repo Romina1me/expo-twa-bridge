@@ -68,10 +68,14 @@ internal class TwaPostMessageRecovery(
       return false
     }
     invalidateForRecovery(reason)
-    return reserveAutomaticRecovery(reason)
+    if (!reserveAutomaticRecovery(reason)) {
+      return false
+    }
+    onRecoveryRequired(reason)
+    return true
   }
 
-  fun beginRecovery(): Boolean {
+  fun beginRecovery(allowRestart: Boolean = false): Boolean {
     if (!state.enabled(destroyedProvider()) ||
       destroyedProvider() ||
       !launchSettledProvider()
@@ -79,8 +83,11 @@ internal class TwaPostMessageRecovery(
       return false
     }
     if (state.sessionRecoveryInProgress) {
-      Log.i(TAG, "PostMessage channel recovery is already in progress.")
-      return false
+      if (!allowRestart) {
+        Log.i(TAG, "PostMessage channel recovery is already in progress.")
+        return false
+      }
+      Log.w(TAG, "Restarting PostMessage recovery for a lost browser session.")
     }
     if (state.channelReady) {
       emitClosed()

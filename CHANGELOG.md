@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.7 (2026-12-20)
+
+- Fix the Android Kotlin compilation failure in 0.1.6. The new PostMessage and
+  reconnect collaborator files referenced a missing `PostMessageHealthIssue`
+  enum and were not wired into `TwaPostMessageChannel`,
+  `TwaBrowserConnection`, `TwaServiceReconnectCoordinator` or
+  `StrictTwaLauncher`; the module now compiles cleanly again.
+- Complete the PostMessage state machine with bounded initialization deadlines
+  (8 s for origin validation and channel initialization, 12 s recovery
+  watchdog), stale `MessagePort` detection on send/receive, and at most three
+  automatic recovery attempts before reporting
+  `ERR_TWA_POSTMESSAGE_UNAVAILABLE`.
+- Add bounded exponential Custom Tabs service reconnection after a post-launch
+  disconnect (500 ms to 8 s, five attempts, 8 s connect timeout). Exhausting
+  the reconnect budget reports one channel error and stops binding; reconnects
+  and foreground health checks restore missing or invalidated sessions without
+  duplicating requests, restart a recovery whose session disappeared, and keep
+  binding deaths inside the same bounded reconnect cycle. Destroying the
+  channel now cancels deadlines and suppresses late browser callbacks.
+- Align the Android library `version` / `versionName` with the npm package
+  version and correct two reconnect test assertions that compared the original
+  session's request count against zero instead of its initial open request.
+
 ## 0.1.5 (2026-12-19)
 
 - Rework the Android TWA and Custom Tabs lifecycle to be event-driven, removing

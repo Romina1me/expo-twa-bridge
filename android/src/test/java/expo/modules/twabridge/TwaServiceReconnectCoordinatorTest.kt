@@ -298,7 +298,7 @@ class TwaServiceReconnectCoordinatorTest {
     assertEquals(0, h.scheduler.pendingCount)
     assertEquals(1, h.callback.events.count { it == "channelReady" && true } - 1)
     assertEquals(2, h.callback.events.count { it == "channelReady" })
-    assertEquals(0, initial.requestCount)
+    assertEquals(1, initial.requestCount)
     assertEquals(0, h.channel.postMessage("after-reconnect"))
     assertEquals(listOf("after-reconnect"), replacement.sentMessages)
   }
@@ -345,7 +345,7 @@ class TwaServiceReconnectCoordinatorTest {
     assertEquals(sessionsBefore + 1, h.createSessionCount)
     assertTrue(h.channel.isRecoveryInProgress())
     assertEquals(1, replacement.validatedOrigins.size)
-    assertEquals(0, initial.requestCount)
+    assertEquals(1, initial.requestCount)
     assertTrue(h.callback.messages.isEmpty())
 
     h.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
@@ -377,6 +377,36 @@ class TwaServiceReconnectCoordinatorTest {
     assertTrue(h.channel.isReady())
     assertEquals(0, h.channel.postMessage("restored"))
     assertEquals(listOf("restored"), replacement.sentMessages)
+  }
+
+  @Test
+  fun `foreground audit restarts recovery when the session disappears mid-recovery`() {
+    val h = RecoveryHarness()
+    h.startReadyLaunch()
+    val firstReplacement = FakePostMessageSession("first-replacement")
+    h.currentSession = firstReplacement
+
+    h.channel.onPostMessage("from-stale-port")
+    val sessionsAfterStart = h.createSessionCount
+    assertTrue(h.channel.isRecoveryInProgress())
+    assertEquals(1, h.callback.events.count { it == "channelClosed" })
+
+    h.browserConnection.clearSession()
+    val secondReplacement = FakePostMessageSession("second-replacement")
+    h.currentSession = secondReplacement
+    h.coordinator.onForeground()
+
+    assertEquals(sessionsAfterStart + 1, h.createSessionCount)
+    assertTrue(h.channel.isRecoveryInProgress())
+    assertEquals(1, secondReplacement.validatedOrigins.size)
+    assertEquals(1, h.callback.events.count { it == "channelClosed" })
+
+    h.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    assertEquals(1, secondReplacement.requestCount)
+    h.channel.onMessageChannelReady()
+
+    assertTrue(h.channel.isReady())
+    assertEquals(0, h.scheduler.pendingCount)
   }
 
   @Test

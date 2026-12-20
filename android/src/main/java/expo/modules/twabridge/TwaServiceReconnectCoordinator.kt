@@ -35,6 +35,34 @@ internal class TwaServiceReconnectCoordinator(
     }
   }
 
+  /**
+   * Entry point for channel-level recovery (validation timeout, channel init
+   * timeout or a stale port). Uses the live service session when possible and
+   * otherwise falls back to the bounded service reconnect cycle.
+   */
+  fun recoverAutomatically(reason: String) {
+    if (!postMessageChannel.isEnabled()) {
+      return
+    }
+    Log.w(TAG, "Recovering the PostMessage channel automatically: $reason")
+    val client = browserConnection.client
+    if (browserConnection.isServiceConnected && client != null) {
+      recoverPostMessageSession(client)
+      return
+    }
+    if (!postMessageChannel.markServiceRecoveryNeeded()) {
+      return
+    }
+    if (browserConnection.providerPackage == null) {
+      postMessageChannel.recoveryFailed(
+        "The browser service is unavailable to restore the PostMessage channel.",
+        null
+      )
+      return
+    }
+    browserConnection.forceServiceReconnect()
+  }
+
   fun onForeground() {
     // Do not restart a binding that is already waiting for Android's callback.
     if (browserConnection.isBinding) {
@@ -76,7 +104,9 @@ internal class TwaServiceReconnectCoordinator(
    */
   private fun recoverPostMessageSession(client: CustomTabsClient) {
     Log.i(TAG, "Restoring the PostMessage channel on the connected service.")
-    if (!postMessageChannel.beginRecovery()) {
+    val recovering = postMessageChannel.beginRecovery() ||
+      (browserConnection.session == null && postMessageChannel.restartRecovery())
+    if (!recovering) {
       Log.w(TAG, "The PostMessage channel cannot be recovered for this launch.")
       return
     }

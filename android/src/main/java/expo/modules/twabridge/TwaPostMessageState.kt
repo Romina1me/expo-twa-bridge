@@ -11,6 +11,7 @@ internal class TwaPostMessageState {
   var sourceOrigin: String? = null
   var targetOrigin: String? = null
   var autoReconnect = false
+  var terminated = false
 
   var validationRequested = false
   var validationComplete = false
@@ -41,6 +42,7 @@ internal class TwaPostMessageState {
     this.sourceOrigin = sourceOrigin
     this.targetOrigin = targetOrigin
     this.autoReconnect = autoReconnect
+    terminated = false
     validationRequested = false
     validationComplete = false
     validated = false
