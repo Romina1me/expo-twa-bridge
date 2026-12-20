@@ -2,7 +2,14 @@ package expo.modules.twabridge
 
 internal object PostMessageInitializationTimeouts {
   const val VALIDATION_TIMEOUT_MS = 8_000L
-  const val CHANNEL_INIT_TIMEOUT_MS = 8_000L
+
+  /**
+   * How long to wait for Chrome's onMessageChannelReady before treating an
+   * accepted requestPostMessageChannel request as ready anyway. Chrome
+   * intermittently delivers the page's MessagePort without invoking the
+   * callback, and waiting 8 seconds left the page disconnected.
+   */
+  const val CHANNEL_READY_FALLBACK_MS = 250L
   const val RECOVERY_WATCHDOG_MS = 12_000L
   const val NAVIGATION_SETTLE_TIMEOUT_MS = 2_000L
   const val MAX_AUTOMATIC_RECOVERY_ATTEMPTS = 3
@@ -20,7 +27,7 @@ internal class TwaPostMessageDeadlines(
   private val scheduler: TwaScheduler,
   private val clock: () -> Long,
   private val onValidationTimeout: () -> Unit,
-  private val onChannelTimeout: () -> Unit,
+  private val onChannelFallback: () -> Unit,
   private val onRecoveryWatchdog: () -> Unit,
   private val onNavigationTimeout: () -> Unit = {}
 ) {
@@ -59,7 +66,7 @@ internal class TwaPostMessageDeadlines(
   fun armChannel() {
     cancelChannelLocked()
     val token = channelToken
-    val timeout = PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS
+    val timeout = PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
     channelDeadlineAt = clock() + timeout
     channelTask = scheduler.postDelayed(timeout) {
       onChannelTimer(token)
@@ -143,7 +150,7 @@ internal class TwaPostMessageDeadlines(
       channelTask = null
       channelDeadlineAt = null
     }
-    onChannelTimeout()
+    onChannelFallback()
   }
 
   private fun onRecoveryTimer(token: Int) {

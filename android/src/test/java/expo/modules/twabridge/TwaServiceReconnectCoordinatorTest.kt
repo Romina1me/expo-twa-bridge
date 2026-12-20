@@ -304,7 +304,7 @@ class TwaServiceReconnectCoordinatorTest {
   }
 
   @Test
-  fun `channel timeout reuses the live session without a foreground callback`() {
+  fun `delivery failure reuses the live session without a foreground callback`() {
     val h = RecoveryHarness()
     val initial = h.startReadyLaunch(autoReconnect = true)
     h.channel.onNavigationStarted()
@@ -312,10 +312,16 @@ class TwaServiceReconnectCoordinatorTest {
     assertEquals(2, initial.requestCount)
     assertFalse(h.channel.isReady())
 
+    h.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(h.channel.isReady())
+    assertEquals(2, h.callback.events.count { it == "channelReady" })
+
     val replacement = FakePostMessageSession("replacement")
     h.currentSession = replacement
     val sessionsBefore = h.createSessionCount
-    h.scheduler.advanceBy(PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS)
+    h.channel.onPostMessageFailure("delivery failed")
 
     assertTrue(h.channel.isRecoveryInProgress())
     assertEquals(sessionsBefore, h.createSessionCount)
@@ -326,8 +332,8 @@ class TwaServiceReconnectCoordinatorTest {
     assertEquals(1, replacement.requestCount)
     h.channel.onMessageChannelReady()
     assertTrue(h.channel.isReady())
-    assertEquals(2, h.callback.events.count { it == "channelReady" })
-    assertEquals(1, h.callback.events.count { it == "channelClosed" })
+    assertEquals(3, h.callback.events.count { it == "channelReady" })
+    assertEquals(2, h.callback.events.count { it == "channelClosed" })
     assertEquals(0, h.scheduler.pendingCount)
   }
 

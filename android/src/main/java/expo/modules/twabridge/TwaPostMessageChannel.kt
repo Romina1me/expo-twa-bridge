@@ -32,7 +32,7 @@ internal class TwaPostMessageChannel(
     scheduler = scheduler,
     clock = clock,
     onValidationTimeout = { handleValidationTimeout() },
-    onChannelTimeout = { handleChannelTimeout() },
+    onChannelFallback = { handleChannelReadyFallback() },
     onRecoveryWatchdog = { handleRecoveryWatchdog() },
     onNavigationTimeout = { handleNavigationTimeout() }
   )
@@ -145,20 +145,36 @@ internal class TwaPostMessageChannel(
       )
       return null
     }
-    if (result != CustomTabsService.RESULT_SUCCESS) {
-      if (result == CustomTabsService.RESULT_FAILURE_MESSAGING_ERROR) {
-        // The page can receive a fresh MessagePort slightly after
-        // onMessageChannelReady (for example right after a navigation). The
-        // channel is still valid, so let the caller retry instead of tearing
-        // it down and creating a session that is no longer attached to the tab.
-        Log.w(TAG, "The page's MessagePort is not ready yet (result=$result).")
-      } else {
-        recovery.handleChannelFailure(
-          "The browser rejected the PostMessage (result=$result)."
-        )
-      }
+    if (result == CustomTabsService.RESULT_SUCCESS) {
+      // A delivered message proves the page's MessagePort is attached and
+      // can reset the bounded recovery budget even when readiness came from
+      // the accepted-request fallback rather than onMessageChannelReady.
+      recovery.onChannelConfirmed()
+    } else if (result == CustomTabsService.RESULT_FAILURE_MESSAGING_ERROR) {
+      // The page can receive a fresh MessagePort slightly after
+      // onMessageChannelReady (for example right after a navigation). The
+      // channel is still valid, so let the caller retry instead of tearing
+      // it down and creating a session that is no longer attached to the tab.
+      Log.w(TAG, "The page's MessagePort is not ready yet (result=$result).")
+    } else {
+      recovery.handleChannelFailure(
+        "The browser rejected the PostMessage (result=$result)."
+      )
     }
     return result
+  }
+
+  /**
+   * Invalidates the channel after the caller exhausted its bounded retries
+   * for RESULT_FAILURE_MESSAGING_ERROR. The browser accepted the channel
+   * request but never attached a usable port, so recovery is scheduled.
+   */
+  @Synchronized
+  fun onPostMessageFailure(message: String) {
+    if (!state.enabled(isDestroyed())) {
+      return
+    }
+    recovery.handleChannelFailure(message)
   }
 
   /** Submits origin validation using an already adapted PostMessage session. */
@@ -304,34 +320,76 @@ internal class TwaPostMessageChannel(
   @Synchronized
   fun onMessageChannelReady() {
     if (!state.enabled(isDestroyed()) ||
-      !state.channelRequested ||
-      state.channelReady ||
       state.channelClosedEmitted ||
       state.channelErrorEmitted
     ) {
       return
     }
 
+    if (state.channelReady) {
+      // The fallback already announced readiness; the browser callback is
+      // still proof the channel is real, so let it confirm the recovery budget.
+      recovery.onChannelConfirmed()
+      return
+    }
+
+    if (!state.channelRequested) {
+      return
+    }
+
+    completeChannelReady(confirmed = true)
+  }
+
+  /**
+   * Completes readiness for an accepted channel request on the next tick if
+   * the browser does not deliver onMessageChannelReady. Chrome intermittently
+   * accepts requestPostMessageChannel and delivers the MessagePort to the page
+   * without invoking the callback, so waiting only for the callback leaves a
+   * working page permanently disconnected.
+   */
+  private fun completeChannelReady(confirmed: Boolean) {
     deadlines.cancelAll()
     state.channelRequested = false
     state.channelReady = true
     state.channelCloseReportedUntilReady = false
-    recovery.onChannelReady()
+    if (confirmed) {
+      recovery.onChannelReady()
+    } else {
+      recovery.onRequestAccepted()
+    }
     Log.i(TAG, "PostMessage channel ready.")
     callbackProvider()?.onChannelReady()
   }
 
   @Synchronized
   fun onPostMessage(message: String) {
-    if (!state.ready(isDestroyed())) {
+    if (!state.enabled(isDestroyed()) || state.channelErrorEmitted) {
       return
     }
-    val current = resolveSession()
-    if (current == null || !sessionMatchesLocked(current)) {
-      recovery.handleChannelFailure(
-        "Received a PostMessage from a stale browser session."
-      )
-      return
+
+    if (!state.ready(isDestroyed())) {
+      if (!state.channelRequested || state.channelClosedEmitted) {
+        return
+      }
+      val current = resolveSession() ?: return
+      if (!sessionMatchesLocked(current)) {
+        recovery.handleChannelFailure(
+          "Received a PostMessage from a stale browser session."
+        )
+        return
+      }
+      // A message from the page proves the port is attached even while the
+      // browser has not sent its readiness callback yet.
+      completeChannelReady(confirmed = true)
+    } else {
+      val current = resolveSession()
+      if (current == null || !sessionMatchesLocked(current)) {
+        recovery.handleChannelFailure(
+          "Received a PostMessage from a stale browser session."
+        )
+        return
+      }
+      recovery.onChannelConfirmed()
     }
 
     Log.i(TAG, "PostMessage received (${message.length} chars).")
@@ -520,18 +578,17 @@ internal class TwaPostMessageChannel(
     }
   }
 
-  private fun handleChannelTimeout() {
+  private fun handleChannelReadyFallback() {
     synchronized(this) {
       if (!state.enabled(isDestroyed()) ||
         !state.channelRequested ||
-        state.channelReady
+        state.channelReady ||
+        state.channelClosedEmitted ||
+        state.channelErrorEmitted
       ) {
         return
       }
-      val reason = "PostMessage channel did not become ready via " +
-        "onMessageChannelReady in time."
-      Log.w(TAG, reason)
-      recovery.handleTimeoutRecovery(reason)
+      completeChannelReady(confirmed = false)
     }
   }
 

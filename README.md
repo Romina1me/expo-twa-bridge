@@ -299,16 +299,26 @@ instead.
 The channel stays event-driven, with bounded safety nets for a browser that
 stops responding:
 
-- Origin validation and channel initialization each have an 8-second deadline,
-  and a recovery attempt has a 12-second watchdog.
-- A timed-out channel, a rejected send, a changed session or a message from a
-  stale port invalidates the old channel and triggers automatic recovery. The
-  browser can briefly reject a send with `RESULT_FAILURE_MESSAGING_ERROR` (`-3`)
-  while a new document's MessagePort is still attaching; the native call retries
-  that result a few times before treating it as a failure. At most three
-  automatic recovery attempts are made; if they are exhausted the channel reports
-  `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops retrying automatically until a
-  later navigation, foreground resume or a new launch.
+- Origin validation has an 8-second deadline and a recovery attempt has a
+  12-second watchdog. An accepted `requestPostMessageChannel` request announces
+  `onChannelReady` after a 250 ms fallback if Chrome has not delivered its
+  `onMessageChannelReady` callback; a page message received before that callback
+  also completes readiness. The bounded recovery budget is only reset by a real
+  browser callback or a message delivered with `RESULT_SUCCESS`.
+- A rejected send, a changed session or a message from a stale port invalidates
+  the old channel and triggers automatic recovery. The browser can briefly
+  reject a send with `RESULT_FAILURE_MESSAGING_ERROR` (`-3`) while a new
+  document's MessagePort is still attaching; the native call retries that
+  result with delays of 40, 80, 160, 320 and 640 ms before invalidating the
+  channel. At most three automatic recovery attempts are made; if they are
+  exhausted the channel reports `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops
+  retrying automatically until a later navigation, foreground resume or a new
+  launch.
+- A navigation that reports `NAVIGATION_STARTED` without `NAVIGATION_FINISHED`
+  (for example a back-forward cache restore) falls back to reconnecting after
+  2 seconds. If the real completion arrives later, the channel is reopened for
+  the committed document. Recovery reuses the live browser session because a
+  replacement session is not attached to the existing TWA tab.
 - If the Custom Tabs service disconnects after launch, reconnect attempts use
   bounded exponential backoff (500 ms, 1 s, 2 s, 4 s, 8 s) with an 8-second
   connect timeout per attempt. After five failed attempts the module emits one
@@ -506,7 +516,7 @@ Install the app, then for each row launch from a cold start (force-stop the app
 | PostMessage enabled, `autoReconnect` off | `onChannelReady`, then `onChannelClosed` after a cross-document navigation |
 | PostMessage enabled, `autoReconnect` on | `onChannelClosed` then a second `onChannelReady` after navigation |
 | Force-stop Chrome while the TWA is foregrounded | `onServiceDisconnected` fires; the page state is whatever Chrome left. If the service returns, bounded reconnect attempts restore the PostMessage channel |
-| PostMessage enabled, browser never calls `onMessageChannelReady` | After the 8-second channel deadline the module retries recovery up to three times, then emits `onChannelError` with `ERR_TWA_POSTMESSAGE_UNAVAILABLE` |
+| PostMessage enabled, browser never calls `onMessageChannelReady` | The accepted request is announced as ready after the 250 ms fallback; if sends keep failing with `RESULT_FAILURE_MESSAGING_ERROR`, recovery runs up to three times, then emits `onChannelError` with `ERR_TWA_POSTMESSAGE_UNAVAILABLE` |
 | Custom Tabs service disconnects and cannot be rebound | Retries follow the 500 ms to 8 s backoff, then one `ERR_TWA_POSTMESSAGE_UNAVAILABLE` error is reported after five attempts |
 
 Watch the module's own log for what the app side observed:

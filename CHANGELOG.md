@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Reuse the live browser session when recovering the PostMessage channel after
+  a disconnect or failure instead of creating a replacement session that is not
+  attached to the existing TWA tab.
+- Retry early PostMessage sends that the browser rejects with
+  `RESULT_FAILURE_MESSAGING_ERROR` (`-3`) on the main looper with delays of 40,
+  80, 160, 320 and 640 ms instead of tearing down a usable channel. Exhausted
+  retries invalidate the channel and schedule bounded recovery.
+- Recover a navigation that reports `NAVIGATION_STARTED` without
+  `NAVIGATION_FINISHED` after a 2-second fallback, and reopen the channel if the
+  real completion arrives later.
+- Announce an accepted PostMessage channel request as ready after a 250 ms
+  fallback when Chrome does not deliver `onMessageChannelReady`, accept page
+  messages before that callback as readiness, and only reset the bounded
+  recovery budget on a real browser callback or a successful send.
+
 ## 0.1.7 (2026-12-20)
 
 - Fix the Android Kotlin compilation failure in 0.1.6. The new PostMessage and

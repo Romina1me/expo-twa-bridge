@@ -348,6 +348,10 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   fun postMessage(message: String): Int? = postMessageChannel.postMessage(message)
 
+  fun onPostMessageDeliveryFailed(message: String) {
+    postMessageChannel.onPostMessageFailure(message)
+  }
+
   fun isPostMessageReady(): Boolean = postMessageChannel.isReady()
 
   /** Re-checks the PostMessage connection when the host returns to foreground. */

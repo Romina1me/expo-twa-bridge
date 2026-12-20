@@ -121,6 +121,10 @@ internal class TwaLaunchController(
       CustomTabsService.RESULT_FAILURE_MESSAGING_ERROR -> {
         val delay = MESSAGE_RETRY_DELAYS_MS.getOrNull(attempt)
         if (delay == null) {
+          target.onPostMessageDeliveryFailed(
+            "The page's MessagePort did not accept the PostMessage after retries " +
+              "(result code $result)."
+          )
           promise.reject(
             "ERR_TWA_POSTMESSAGE_FAILED",
             "The browser rejected the PostMessage (result code $result).",

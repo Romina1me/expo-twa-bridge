@@ -22,9 +22,23 @@ internal class TwaPostMessageRecovery(
     get() = state.sessionRecoveryInProgress
 
   fun onChannelReady() {
+    onRequestAccepted()
+    state.automaticRecoveryAttempts = 0
+  }
+
+  /**
+   * A channel request was accepted and announced without waiting for Chrome's
+   * onMessageChannelReady callback. Do not reset the recovery budget here:
+   * only a browser callback or a delivered message proves the port exists.
+   */
+  fun onRequestAccepted() {
     state.pendingServiceRecovery = false
     state.sessionRecoveryInProgress = false
     state.deferredRecoveryReason = null
+  }
+
+  /** A real browser callback or delivered message proved the channel works. */
+  fun onChannelConfirmed() {
     state.automaticRecoveryAttempts = 0
   }
 
