@@ -455,6 +455,65 @@ class TwaPostMessageChannelTest {
   }
 
   @Test
+  fun `missing session when requesting the channel starts automatic recovery`() {
+    val f = PostMessageFixture()
+    f.prepareLaunch()
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    f.launchSettled = true
+    f.channel.onLaunchSettled()
+    f.session = null
+    f.channel.onNavigationFinished()
+
+    assertEquals(1, f.recoveryReasons.size)
+    assertEquals(0, f.scheduler.pendingCount)
+    assertFalse(f.channel.isReady())
+    assertEquals(PostMessageChannelStatus.SESSION_INVALIDATED, f.channel.status())
+
+    val replacement = f.beginRecoveryWith(FakePostMessageSession("replacement"))
+    assertTrue(f.channel.isReady())
+    assertEquals(1, replacement.requestCount)
+  }
+
+  @Test
+  fun `reporting a channel error cancels pending initialization deadlines`() {
+    val f = PostMessageFixture()
+    f.prepareLaunch()
+    assertEquals(1, f.scheduler.pendingCount)
+
+    f.channel.emitChannelError(
+      "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
+      "The browser could not create a session.",
+      null
+    )
+
+    assertEquals(0, f.scheduler.pendingCount)
+    assertEquals(1, f.callback.errors.size)
+    assertEquals(PostMessageChannelStatus.CHANNEL_FAILED, f.channel.status())
+    f.scheduler.advanceBy(60_000)
+    assertTrue(f.recoveryReasons.isEmpty())
+  }
+
+  @Test
+  fun `destroy suppresses callbacks from late browser events`() {
+    val f = PostMessageFixture()
+    f.openInitialChannel()
+    val eventsBeforeDestroy = f.callback.events.toList()
+
+    assertTrue(f.channel.destroy())
+    f.channel.onMessageChannelReady()
+    f.channel.onPostMessage("late")
+    f.channel.emitChannelError("ERR_TWA_POSTMESSAGE_UNAVAILABLE", "late", null)
+    f.channel.onServiceDisconnected()
+    f.channel.onNavigationFinished()
+    f.scheduler.advanceBy(60_000)
+
+    assertEquals(eventsBeforeDestroy + "channelClosed", f.callback.events)
+    assertEquals(0, f.scheduler.pendingCount)
+    assertFalse(f.channel.isEnabled())
+    assertFalse(f.channel.destroy())
+  }
+
+  @Test
   fun `synchronous rejection allows a later navigation to validate and request again`() {
     val f = PostMessageFixture()
     val session = FakePostMessageSession()

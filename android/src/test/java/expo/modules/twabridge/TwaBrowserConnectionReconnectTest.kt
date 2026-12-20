@@ -125,6 +125,90 @@ class TwaBrowserConnectionReconnectTest {
   }
 
   @Test
+  fun `binding death during reconnect continues the bounded backoff cycle`() {
+    val scheduler = FakeTwaScheduler()
+    val host = RecordingHost(settled = true)
+    val context = ContextWrapper(null)
+    var bindCalls = 0
+    var lastConnection: CustomTabsServiceConnection? = null
+    val connection = TwaBrowserConnection(
+      appContext = context,
+      timelineProvider = { LaunchTimeline() },
+      host = host,
+      scheduler = scheduler,
+      binder = { _, _, serviceConnection ->
+        bindCalls += 1
+        lastConnection = serviceConnection
+        true
+      },
+      unbinder = { _, _ -> },
+      sessionFactory = { _, _ -> null }
+    )
+
+    connection.connect("com.example.browser") { }
+    val component = ComponentName("com.example.browser", "BrowserService")
+    lastConnection!!.onServiceDisconnected(component)
+    scheduler.advanceBy(500)
+    assertEquals(2, bindCalls)
+    assertEquals(1, scheduler.pendingCount) // connect timeout
+
+    lastConnection!!.onBindingDied(component)
+
+    assertEquals(2, bindCalls)
+    assertTrue(connection.isReconnectInProgress)
+    assertEquals(1, scheduler.pendingCount)
+    assertEquals(1_000L, scheduler.nextDelayMs)
+    scheduler.advanceBy(1_000)
+    assertEquals(3, bindCalls)
+    assertEquals(ServiceReconnectPolicy.CONNECT_TIMEOUT_MS, scheduler.nextDelayMs)
+
+    connection.unbind()
+    assertEquals(0, scheduler.pendingCount)
+  }
+
+  @Test
+  fun `post-launch binding death rebinds once with a connect timeout`() {
+    val scheduler = FakeTwaScheduler()
+    val host = RecordingHost(settled = true)
+    val context = ContextWrapper(null)
+    var bindCalls = 0
+    var lastConnection: CustomTabsServiceConnection? = null
+    val connection = TwaBrowserConnection(
+      appContext = context,
+      timelineProvider = { LaunchTimeline() },
+      host = host,
+      scheduler = scheduler,
+      binder = { _, _, serviceConnection ->
+        bindCalls += 1
+        lastConnection = serviceConnection
+        true
+      },
+      unbinder = { _, _ -> },
+      sessionFactory = { _, _ -> null }
+    )
+
+    connection.connect("com.example.browser") { }
+    val component = ComponentName("com.example.browser", "BrowserService")
+    lastConnection!!.onBindingDied(component)
+
+    assertEquals(2, bindCalls)
+    assertEquals(listOf("disconnectedAfterLaunch"), host.events)
+    assertEquals(1, scheduler.pendingCount)
+    assertEquals(ServiceReconnectPolicy.CONNECT_TIMEOUT_MS, scheduler.nextDelayMs)
+    assertFalse(connection.isReconnectInProgress)
+
+    scheduler.advanceBy(ServiceReconnectPolicy.CONNECT_TIMEOUT_MS)
+
+    assertEquals(2, bindCalls)
+    assertTrue(connection.isReconnectInProgress)
+    assertEquals(1, scheduler.pendingCount)
+    assertEquals(ServiceReconnectPolicy.INITIAL_BACKOFF_MS, scheduler.nextDelayMs)
+
+    connection.unbind()
+    assertEquals(0, scheduler.pendingCount)
+  }
+
+  @Test
   fun `pre-launch disconnect keeps the existing failure path unchanged`() {
     val scheduler = FakeTwaScheduler()
     val host = RecordingHost(settled = false)
