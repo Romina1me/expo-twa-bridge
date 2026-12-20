@@ -1,6 +1,8 @@
 package expo.modules.twabridge
 
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsService
 import expo.modules.kotlin.Promise
@@ -71,12 +73,73 @@ internal class TwaLaunchController(
     }
   }
 
+  private val retryHandler = Handler(Looper.getMainLooper())
+
   /**
    * Sends a message to the web page through the existing session.
    *
-   * Returns the browser result code, or null when the channel is not ready.
+   * The browser reports `RESULT_FAILURE_MESSAGING_ERROR` when the page's
+   * MessagePort is not attached yet, which happens for a few milliseconds
+   * right after `onMessageChannelReady` on a reload. Retrying on the native
+   * main looper (instead of a JS timer, which can be paused while the wrapper
+   * Activity is in the background) lets the announcement arrive reliably.
    */
-  fun postMessage(message: String): Int? = launcher?.postMessage(message)
+  fun postMessage(message: String, promise: Promise) {
+    val activeLauncher = launcher
+    if (activeLauncher == null) {
+      promise.reject(
+        "ERR_TWA_POSTMESSAGE_NOT_READY",
+        "The PostMessage channel is not ready. Launch a TWA with postMessage enabled first.",
+        null
+      )
+      return
+    }
+    sendPostMessage(activeLauncher, message, 0, promise)
+  }
+
+  private fun sendPostMessage(
+    target: StrictTwaLauncher,
+    message: String,
+    attempt: Int,
+    promise: Promise
+  ) {
+    if (launcher !== target) {
+      promise.reject(
+        "ERR_TWA_POSTMESSAGE_NOT_READY",
+        "The PostMessage channel is not ready.",
+        null
+      )
+      return
+    }
+    when (val result = target.postMessage(message)) {
+      null -> promise.reject(
+        "ERR_TWA_POSTMESSAGE_NOT_READY",
+        "The PostMessage channel is not ready.",
+        null
+      )
+      CustomTabsService.RESULT_SUCCESS -> promise.resolve(null)
+      CustomTabsService.RESULT_FAILURE_MESSAGING_ERROR -> {
+        val delay = MESSAGE_RETRY_DELAYS_MS.getOrNull(attempt)
+        if (delay == null) {
+          promise.reject(
+            "ERR_TWA_POSTMESSAGE_FAILED",
+            "The browser rejected the PostMessage (result code $result).",
+            null
+          )
+        } else {
+          retryHandler.postDelayed(
+            { sendPostMessage(target, message, attempt + 1, promise) },
+            delay
+          )
+        }
+      }
+      else -> promise.reject(
+        "ERR_TWA_POSTMESSAGE_FAILED",
+        "The browser rejected the PostMessage (result code $result).",
+        null
+      )
+    }
+  }
 
   fun isPostMessageReady(): Boolean = launcher?.isPostMessageReady() == true
 
@@ -333,5 +396,12 @@ internal class TwaLaunchController(
     return runCatching {
       activity.packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
     }.getOrDefault("unknown")
+  }
+
+  private companion object {
+    const val TAG = "ExpoTwaBridge"
+
+    // Bounded retry window for a MessagePort that is still being attached.
+    val MESSAGE_RETRY_DELAYS_MS = longArrayOf(40L, 80L, 160L, 320L, 640L)
   }
 }

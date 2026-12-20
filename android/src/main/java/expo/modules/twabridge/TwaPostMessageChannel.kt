@@ -33,7 +33,8 @@ internal class TwaPostMessageChannel(
     clock = clock,
     onValidationTimeout = { handleValidationTimeout() },
     onChannelTimeout = { handleChannelTimeout() },
-    onRecoveryWatchdog = { handleRecoveryWatchdog() }
+    onRecoveryWatchdog = { handleRecoveryWatchdog() },
+    onNavigationTimeout = { handleNavigationTimeout() }
   )
 
   private val recovery = TwaPostMessageRecovery(
@@ -145,9 +146,17 @@ internal class TwaPostMessageChannel(
       return null
     }
     if (result != CustomTabsService.RESULT_SUCCESS) {
-      recovery.handleChannelFailure(
-        "The browser rejected the PostMessage (result=$result)."
-      )
+      if (result == CustomTabsService.RESULT_FAILURE_MESSAGING_ERROR) {
+        // The page can receive a fresh MessagePort slightly after
+        // onMessageChannelReady (for example right after a navigation). The
+        // channel is still valid, so let the caller retry instead of tearing
+        // it down and creating a session that is no longer attached to the tab.
+        Log.w(TAG, "The page's MessagePort is not ready yet (result=$result).")
+      } else {
+        recovery.handleChannelFailure(
+          "The browser rejected the PostMessage (result=$result)."
+        )
+      }
     }
     return result
   }
@@ -188,6 +197,8 @@ internal class TwaPostMessageChannel(
     }
     state.navigationFinished = false
     state.navigationStartedWhileActive = true
+    state.navigationFallbackUsed = false
+    deadlines.armNavigation()
 
     if (state.channelReady) {
       // A cross-document navigation discards the document's MessagePort.
@@ -209,6 +220,26 @@ internal class TwaPostMessageChannel(
     if (!state.enabled(isDestroyed())) {
       return
     }
+    deadlines.cancelNavigation()
+    if (state.navigationFallbackUsed) {
+      state.navigationFallbackUsed = false
+      // The real completion arrived after the fallback already opened a
+      // channel for the still-loading document. Re-open it for the document
+      // that actually committed so the page receives a fresh ready frame.
+      if (state.channelReady) {
+        emitChannelClosed()
+      }
+      deadlines.cancelChannel()
+      state.channelReady = false
+      state.channelRequested = false
+      state.channelSessionIdentity = null
+      state.channelClosedEmitted = false
+      state.channelCloseReportedUntilReady = false
+    }
+    finishNavigationLocked()
+  }
+
+  private fun finishNavigationLocked() {
     state.navigationFinished = true
     val current = resolveSession()
 
@@ -218,12 +249,16 @@ internal class TwaPostMessageChannel(
       !state.sessionRecoveryInProgress
     ) {
       // A failed or synchronously rejected validation gets a fresh attempt on
-      // a later navigation instead of staying permanently failed.
+      // a later navigation instead of staying permanently failed. The new page
+      // also gets a fresh bounded recovery budget: attempts spent while the
+      // browser was on another origin must not disable recovery when the user
+      // navigates back to the app.
       validation.clear()
       state.channelErrorEmitted = false
       state.channelClosedEmitted = false
       state.channelCloseReportedUntilReady = false
       state.pendingServiceRecovery = false
+      state.automaticRecoveryAttempts = 0
       validation.submit(current)
       return
     }
@@ -238,6 +273,7 @@ internal class TwaPostMessageChannel(
       state.channelErrorEmitted = false
       state.channelClosedEmitted = false
       state.channelCloseReportedUntilReady = false
+      state.automaticRecoveryAttempts = 0
       maybeRequestChannel()
       return
     }
@@ -507,6 +543,24 @@ internal class TwaPostMessageChannel(
       val reason = "PostMessage channel recovery did not complete in time."
       Log.w(TAG, reason)
       recovery.handleTimeoutRecovery(reason)
+    }
+  }
+
+  private fun handleNavigationTimeout() {
+    synchronized(this) {
+      if (!state.enabled(isDestroyed()) ||
+        state.navigationFinished ||
+        !state.navigationStartedWhileActive
+      ) {
+        return
+      }
+      Log.i(
+        TAG,
+        "Navigation did not report completion; reconnecting the channel for " +
+          "the current page."
+      )
+      state.navigationFallbackUsed = true
+      finishNavigationLocked()
     }
   }
 

@@ -277,7 +277,10 @@ window.addEventListener('message', (event) => {
 ```
 
 Same-document navigations — `history.pushState`, in-page routes, hash changes —
-keep the existing channel and do not trigger a reconnect.
+keep the existing channel and do not trigger a reconnect. If the browser starts
+a navigation but never reports completion (for example a back-forward cache
+restore), a 2-second fallback treats the current document as settled so the
+channel can still open; a late completion reopens it for the committed document.
 
 Without `autoReconnect` (the default) the channel is created once per launch and
 stays closed after a navigation; relaunch to get a new one. Failed origin
@@ -285,10 +288,11 @@ validation can be retried by a later navigation, foreground resume or service
 reconnect.
 
 If the Custom Tabs service disconnects and Android later reconnects it, the
-module creates a new session and reopens the channel for the page that is still
-showing, then emits `onChannelReady` again. This is independent of
-`autoReconnect` and does not relaunch the TWA. If the browser process took the
-page down with it, relaunch instead.
+module reuses the active session when there is one (or creates a new session if
+not) and reopens the channel for the page that is still showing, then emits
+`onChannelReady` again. This is independent of `autoReconnect` and does not
+relaunch the TWA. If the browser process took the page down with it, relaunch
+instead.
 
 ### Recovery and timeouts
 
@@ -298,10 +302,13 @@ stops responding:
 - Origin validation and channel initialization each have an 8-second deadline,
   and a recovery attempt has a 12-second watchdog.
 - A timed-out channel, a rejected send, a changed session or a message from a
-  stale port invalidates the old channel and triggers automatic recovery. At
-  most three automatic recovery attempts are made; if they are exhausted the
-  channel reports `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops retrying
-  automatically until a foreground resume or a new launch.
+  stale port invalidates the old channel and triggers automatic recovery. The
+  browser can briefly reject a send with `RESULT_FAILURE_MESSAGING_ERROR` (`-3`)
+  while a new document's MessagePort is still attaching; the native call retries
+  that result a few times before treating it as a failure. At most three
+  automatic recovery attempts are made; if they are exhausted the channel reports
+  `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops retrying automatically until a
+  later navigation, foreground resume or a new launch.
 - If the Custom Tabs service disconnects after launch, reconnect attempts use
   bounded exponential backoff (500 ms, 1 s, 2 s, 4 s, 8 s) with an 8-second
   connect timeout per attempt. After five failed attempts the module emits one
@@ -553,10 +560,10 @@ Common causes:
   navigation, so relaunch to get a new port. `postMessage: { autoReconnect: true }`
   re-establishes the channel after those navigations. Independently of that
   option, when Android reconnects the Custom Tabs service after a disconnect,
-  the module rebuilds the session and reopens the channel for the existing
-  page. Channel recovery and service reconnects are bounded (three channel
-  recovery attempts and five service reconnect attempts); a browser process
-  that took the page down with it still needs a relaunch.
+  the module reuses the live session (or creates one if none exists) and reopens
+  the channel for the existing page. Channel recovery and service reconnects are
+  bounded (three channel recovery attempts and five service reconnect attempts);
+  a browser process that took the page down with it still needs a relaunch.
 - Messages sent before `onChannelReady` are rejected, not queued.
 - The WebView fallback has no PostMessage channel and is never reported as
   verified. It is only used for browser, session, and launch problems.

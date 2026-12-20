@@ -4,6 +4,7 @@ internal object PostMessageInitializationTimeouts {
   const val VALIDATION_TIMEOUT_MS = 8_000L
   const val CHANNEL_INIT_TIMEOUT_MS = 8_000L
   const val RECOVERY_WATCHDOG_MS = 12_000L
+  const val NAVIGATION_SETTLE_TIMEOUT_MS = 2_000L
   const val MAX_AUTOMATIC_RECOVERY_ATTEMPTS = 3
 }
 
@@ -20,7 +21,8 @@ internal class TwaPostMessageDeadlines(
   private val clock: () -> Long,
   private val onValidationTimeout: () -> Unit,
   private val onChannelTimeout: () -> Unit,
-  private val onRecoveryWatchdog: () -> Unit
+  private val onRecoveryWatchdog: () -> Unit,
+  private val onNavigationTimeout: () -> Unit = {}
 ) {
   private var validationToken = 0
   private var validationTask: TwaScheduledTask? = null
@@ -33,6 +35,9 @@ internal class TwaPostMessageDeadlines(
   private var recoveryToken = 0
   private var recoveryTask: TwaScheduledTask? = null
   private var recoveryDeadlineAt: Long? = null
+
+  private var navigationToken = 0
+  private var navigationTask: TwaScheduledTask? = null
 
   @Synchronized
   fun armValidation() {
@@ -82,11 +87,33 @@ internal class TwaPostMessageDeadlines(
     cancelRecoveryLocked()
   }
 
+  /**
+   * Chrome normally reports NAVIGATION_FINISHED after NAVIGATION_STARTED, but
+   * a history restore from the back-forward cache only reports the start. This
+   * timer lets the channel re-open for the current page when the completion
+   * callback never arrives. Any received NAVIGATION_FINISHED cancels it.
+   */
+  @Synchronized
+  fun armNavigation() {
+    cancelNavigationLocked()
+    val token = navigationToken
+    val timeout = PostMessageInitializationTimeouts.NAVIGATION_SETTLE_TIMEOUT_MS
+    navigationTask = scheduler.postDelayed(timeout) {
+      onNavigationTimer(token)
+    }
+  }
+
+  @Synchronized
+  fun cancelNavigation() {
+    cancelNavigationLocked()
+  }
+
   @Synchronized
   fun cancelAll() {
     cancelValidationLocked()
     cancelChannelLocked()
     cancelRecoveryLocked()
+    cancelNavigationLocked()
   }
 
   @Synchronized
@@ -128,6 +155,14 @@ internal class TwaPostMessageDeadlines(
     onRecoveryWatchdog()
   }
 
+  private fun onNavigationTimer(token: Int) {
+    synchronized(this) {
+      if (token != navigationToken) return
+      navigationTask = null
+    }
+    onNavigationTimeout()
+  }
+
   private fun cancelValidationLocked() {
     validationToken += 1
     validationTask?.cancel()
@@ -147,5 +182,11 @@ internal class TwaPostMessageDeadlines(
     recoveryTask?.cancel()
     recoveryTask = null
     recoveryDeadlineAt = null
+  }
+
+  private fun cancelNavigationLocked() {
+    navigationToken += 1
+    navigationTask?.cancel()
+    navigationTask = null
   }
 }

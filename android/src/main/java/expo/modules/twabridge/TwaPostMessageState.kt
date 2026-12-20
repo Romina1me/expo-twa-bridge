@@ -20,6 +20,7 @@ internal class TwaPostMessageState {
 
   var navigationFinished = false
   var navigationStartedWhileActive = false
+  var navigationFallbackUsed = false
 
   var channelRequested = false
   var channelReady = false
@@ -54,6 +55,7 @@ internal class TwaPostMessageState {
     resetValidation()
     navigationFinished = false
     navigationStartedWhileActive = false
+    navigationFallbackUsed = false
     channelRequested = false
     channelReady = false
     channelErrorEmitted = false
