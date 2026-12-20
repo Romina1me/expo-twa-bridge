@@ -1,0 +1,151 @@
+package expo.modules.twabridge
+
+internal object PostMessageInitializationTimeouts {
+  const val VALIDATION_TIMEOUT_MS = 8_000L
+  const val CHANNEL_INIT_TIMEOUT_MS = 8_000L
+  const val RECOVERY_WATCHDOG_MS = 12_000L
+  const val MAX_AUTOMATIC_RECOVERY_ATTEMPTS = 3
+}
+
+/**
+ * Owns the one-shot validation, channel-init and recovery deadlines for a
+ * [TwaPostMessageChannel].
+ *
+ * Each deadline carries a token so a cancelled or replaced task can never fire
+ * into a newer generation. Expired deadlines are reported through the supplied
+ * callbacks; the owner re-checks its state under its own lock before acting.
+ */
+internal class TwaPostMessageDeadlines(
+  private val scheduler: TwaScheduler,
+  private val clock: () -> Long,
+  private val onValidationTimeout: () -> Unit,
+  private val onChannelTimeout: () -> Unit,
+  private val onRecoveryWatchdog: () -> Unit
+) {
+  private var validationToken = 0
+  private var validationTask: TwaScheduledTask? = null
+  private var validationDeadlineAt: Long? = null
+
+  private var channelToken = 0
+  private var channelTask: TwaScheduledTask? = null
+  private var channelDeadlineAt: Long? = null
+
+  private var recoveryToken = 0
+  private var recoveryTask: TwaScheduledTask? = null
+  private var recoveryDeadlineAt: Long? = null
+
+  @Synchronized
+  fun armValidation() {
+    cancelValidationLocked()
+    val token = validationToken
+    val timeout = PostMessageInitializationTimeouts.VALIDATION_TIMEOUT_MS
+    validationDeadlineAt = clock() + timeout
+    validationTask = scheduler.postDelayed(timeout) {
+      onValidationTimer(token)
+    }
+  }
+
+  @Synchronized
+  fun cancelValidation() {
+    cancelValidationLocked()
+  }
+
+  @Synchronized
+  fun armChannel() {
+    cancelChannelLocked()
+    val token = channelToken
+    val timeout = PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS
+    channelDeadlineAt = clock() + timeout
+    channelTask = scheduler.postDelayed(timeout) {
+      onChannelTimer(token)
+    }
+  }
+
+  @Synchronized
+  fun cancelChannel() {
+    cancelChannelLocked()
+  }
+
+  @Synchronized
+  fun armRecovery() {
+    cancelRecoveryLocked()
+    val token = recoveryToken
+    val timeout = PostMessageInitializationTimeouts.RECOVERY_WATCHDOG_MS
+    recoveryDeadlineAt = clock() + timeout
+    recoveryTask = scheduler.postDelayed(timeout) {
+      onRecoveryTimer(token)
+    }
+  }
+
+  @Synchronized
+  fun cancelRecovery() {
+    cancelRecoveryLocked()
+  }
+
+  @Synchronized
+  fun cancelAll() {
+    cancelValidationLocked()
+    cancelChannelLocked()
+    cancelRecoveryLocked()
+  }
+
+  @Synchronized
+  fun isValidationOverdue(now: Long): Boolean =
+    validationDeadlineAt?.let { now >= it } ?: false
+
+  @Synchronized
+  fun isChannelOverdue(now: Long): Boolean =
+    channelDeadlineAt?.let { now >= it } ?: false
+
+  @Synchronized
+  fun isRecoveryOverdue(now: Long): Boolean =
+    recoveryDeadlineAt?.let { now >= it } ?: false
+
+  private fun onValidationTimer(token: Int) {
+    synchronized(this) {
+      if (token != validationToken) return
+      validationTask = null
+      validationDeadlineAt = null
+    }
+    onValidationTimeout()
+  }
+
+  private fun onChannelTimer(token: Int) {
+    synchronized(this) {
+      if (token != channelToken) return
+      channelTask = null
+      channelDeadlineAt = null
+    }
+    onChannelTimeout()
+  }
+
+  private fun onRecoveryTimer(token: Int) {
+    synchronized(this) {
+      if (token != recoveryToken) return
+      recoveryTask = null
+      recoveryDeadlineAt = null
+    }
+    onRecoveryWatchdog()
+  }
+
+  private fun cancelValidationLocked() {
+    validationToken += 1
+    validationTask?.cancel()
+    validationTask = null
+    validationDeadlineAt = null
+  }
+
+  private fun cancelChannelLocked() {
+    channelToken += 1
+    channelTask?.cancel()
+    channelTask = null
+    channelDeadlineAt = null
+  }
+
+  private fun cancelRecoveryLocked() {
+    recoveryToken += 1
+    recoveryTask?.cancel()
+    recoveryTask = null
+    recoveryDeadlineAt = null
+  }
+}

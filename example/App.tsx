@@ -18,7 +18,7 @@ import {
 import { ExpoTwaBridge, TwaLaunchError } from 'expo-twa-bridge';
 import type { TwaFallbackMode, TwaLaunchMode } from 'expo-twa-bridge';
 
-const DEFAULT_URL = 'https://app.figfit.ir/';
+const DEFAULT_URL = process.env.EXPO_PUBLIC_APP_URL ?? '';
 
 const FALLBACK_LABELS: Record<TwaFallbackMode, string> = {
   'custom-tabs': 'Custom Tabs',
