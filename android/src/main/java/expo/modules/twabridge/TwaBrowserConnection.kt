@@ -12,15 +12,14 @@ import androidx.browser.customtabs.CustomTabsSession
  * Coordinates the Custom Tabs service binding and the current browser session.
  *
  * Binding and session ownership are split into [TwaServiceBinding] and
- * [TwaBrowserSession]. This class only connects the two to the launch
- * lifecycle. It never uses timers: connection progress is driven by Android's
- * service callbacks, and recovery is triggered by a reconnect or foreground
- * event.
+ * [TwaBrowserSession]. This class connects the two to the launch lifecycle and
+ * schedules bounded, single-flight reconnects after a post-launch disconnect.
  */
 internal class TwaBrowserConnection(
   private val appContext: Context,
   private val timelineProvider: () -> LaunchTimeline,
   private val host: Host,
+  private val scheduler: TwaScheduler,
   binder: (
     Context,
     String,
@@ -45,6 +44,7 @@ internal class TwaBrowserConnection(
     fun onServiceConnectedAfterLaunch(client: CustomTabsClient)
     fun onServiceDisconnectedBeforeLaunch()
     fun onServiceDisconnectedAfterLaunch()
+    fun onServiceReconnectExhausted(message: String, cause: Throwable?)
     fun onConnectFailure(message: String, cause: Throwable?)
     fun onBindRejected()
     fun onSessionUnavailable()
@@ -83,6 +83,15 @@ internal class TwaBrowserConnection(
 
   private var initialSessionCallback: ((CustomTabsSession) -> Unit)? = null
   private var reboundAfterBindingDeath = false
+  private var connectTimeoutTask: TwaScheduledTask? = null
+  private var reconnecting = false
+  private var disconnectReported = false
+
+  private val backoff = TwaServiceReconnectBackoff(
+    scheduler = scheduler,
+    onAttempt = { attempt -> performReconnectAttempt(attempt) },
+    onExhausted = { onReconnectExhausted() }
+  )
 
   val session: CustomTabsSession?
     get() = sessions.session
@@ -100,6 +109,10 @@ internal class TwaBrowserConnection(
   /** True while a successful bind is still waiting for Android's callback. */
   val isBinding: Boolean
     get() = binding.isAwaitingConnection
+
+  /** True while a bounded reconnect cycle is scheduled or in flight. */
+  val isReconnectInProgress: Boolean
+    get() = reconnecting
 
   private val serviceListener = object : TwaServiceBinding.Listener {
     override fun onConnected(name: ComponentName, client: CustomTabsClient) {
@@ -121,24 +134,35 @@ internal class TwaBrowserConnection(
     override fun onBindRejected() {
       sessions.clear()
       Log.w(TAG, "The browser rejected the Custom Tabs service binding.")
-      host.onBindRejected()
+      if (reconnecting) {
+        handleReconnectFailure()
+      } else {
+        host.onBindRejected()
+      }
     }
 
     override fun onBindFailed(error: Throwable) {
       sessions.clear()
-      host.onConnectFailure(
-        error.message ?: "Could not bind to the browser's Custom Tabs service.",
-        error
-      )
+      val message =
+        error.message ?: "Could not bind to the browser's Custom Tabs service."
+      if (reconnecting) {
+        Log.w(TAG, message, error)
+        handleReconnectFailure()
+      } else {
+        host.onConnectFailure(message, error)
+      }
     }
   }
 
   /**
    * Binds the browser's Custom Tabs service and creates the launch session when
-   * the connection arrives. Failures are reported through [Host] without
-   * retries or timers.
+   * the connection arrives.
    */
   fun connect(providerPackage: String, onSession: (CustomTabsSession) -> Unit) {
+    cancelConnectTimeout()
+    backoff.reset()
+    reconnecting = false
+    disconnectReported = false
     binding.unbind()
     sessions.clear()
     this.providerPackage = providerPackage
@@ -162,6 +186,10 @@ internal class TwaBrowserConnection(
       return
     }
 
+    cancelConnectTimeout()
+    backoff.onConnected()
+    reconnecting = false
+    disconnectReported = false
     reboundAfterBindingDeath = false
     val timeline = timelineProvider()
     timeline.mark("connected")
@@ -210,35 +238,57 @@ internal class TwaBrowserConnection(
 
   private fun onServiceDisconnected(name: ComponentName) {
     sessions.clear()
+    cancelConnectTimeout()
     timelineProvider().mark("disconnected")
     Log.w(TAG, "Custom Tabs service disconnected: component=${name.flattenToShortString()}")
 
-    // The binding stays registered. Android delivers a later
-    // onCustomTabsServiceConnected on this same connection when the browser
-    // process is available again.
+    if (host.isDestroyed) {
+      binding.unbind()
+      reconnecting = false
+      backoff.cancel()
+      return
+    }
+
     if (!host.isLaunchSettled) {
+      binding.unbind()
       host.onServiceDisconnectedBeforeLaunch()
       return
     }
-    host.onServiceDisconnectedAfterLaunch()
+
+    binding.unbind()
+    reportPostLaunchDisconnectIfNeeded()
+    beginReconnectCycle()
   }
 
   private fun onBindingDied(name: ComponentName) {
     Log.w(TAG, "Custom Tabs service binding died: component=${name.flattenToShortString()}")
     timelineProvider().mark("binding-died")
+    cancelConnectTimeout()
     binding.unbind()
     sessions.clear()
 
     if (host.isDestroyed) return
 
-    if (!reboundAfterBindingDeath && providerPackage != null) {
-      reboundAfterBindingDeath = true
-      bindCurrentProvider()
+    if (reconnecting) {
+      handleReconnectFailure()
       return
     }
 
     if (host.isLaunchSettled) {
-      host.onServiceDisconnectedAfterLaunch()
+      reportPostLaunchDisconnectIfNeeded()
+    }
+
+    if (!reboundAfterBindingDeath && providerPackage != null) {
+      reboundAfterBindingDeath = true
+      bindCurrentProvider()
+      if (host.isLaunchSettled && binding.isAwaitingConnection) {
+        armConnectTimeout()
+      }
+      return
+    }
+
+    if (host.isLaunchSettled) {
+      beginReconnectCycle()
     } else {
       host.onConnectFailure(
         "The browser's Custom Tabs service binding died.",
@@ -249,9 +299,14 @@ internal class TwaBrowserConnection(
 
   private fun onNullBinding(name: ComponentName) {
     Log.w(TAG, "Custom Tabs service returned a null binding: component=${name.flattenToShortString()}")
+    cancelConnectTimeout()
     binding.unbind()
     sessions.clear()
-    host.onBindRejected()
+    if (reconnecting) {
+      handleReconnectFailure()
+    } else {
+      host.onBindRejected()
+    }
   }
 
   /**
@@ -259,9 +314,14 @@ internal class TwaBrowserConnection(
    * Callbacks queued by the replaced binding are ignored by [TwaServiceBinding].
    */
   fun rebind() {
+    if (host.isDestroyed || reconnecting) return
     val packageName = providerPackage
     if (packageName == null) {
       Log.w(TAG, "Cannot rebind the Custom Tabs service: no provider package is known.")
+      return
+    }
+    if (host.isLaunchSettled) {
+      forceServiceReconnect()
       return
     }
     Log.i(TAG, "Rebinding to the $packageName Custom Tabs service.")
@@ -270,6 +330,116 @@ internal class TwaBrowserConnection(
     initialSessionCallback = if (host.isLaunchSettled) null else initialSessionCallback
     reboundAfterBindingDeath = false
     bindCurrentProvider()
+  }
+
+  /**
+   * Schedules a bounded reconnect cycle after a post-launch disconnect or when
+   * recovery is explicitly requested by the foreground coordinator.
+   */
+  fun forceServiceReconnect() {
+    if (host.isDestroyed || !host.isLaunchSettled || reconnecting) return
+    if (providerPackage == null) return
+    binding.unbind()
+    sessions.clear()
+    initialSessionCallback = null
+    beginReconnectCycle()
+  }
+
+  private fun beginReconnectCycle() {
+    if (host.isDestroyed || !host.isLaunchSettled) return
+    if (providerPackage == null) return
+    if (reconnecting) return
+    cancelConnectTimeout()
+    backoff.reset()
+    reconnecting = true
+    if (!backoff.schedule() && !backoff.isExhausted) {
+      reconnecting = false
+    }
+  }
+
+  private fun performReconnectAttempt(attempt: Int) {
+    if (host.isDestroyed || !host.isLaunchSettled) {
+      cancelReconnect()
+      return
+    }
+    val packageName = providerPackage
+    if (packageName == null) {
+      onReconnectExhausted()
+      return
+    }
+    Log.i(TAG, "Reconnecting to the $packageName Custom Tabs service (attempt $attempt).")
+    cancelConnectTimeout()
+    binding.bind(packageName, serviceListener)
+    if (binding.isBound && !binding.isServiceConnected) {
+      armConnectTimeout()
+    }
+  }
+
+  private fun armConnectTimeout() {
+    cancelConnectTimeout()
+    connectTimeoutTask = scheduler.postDelayed(ServiceReconnectPolicy.CONNECT_TIMEOUT_MS) {
+      onConnectTimeout()
+    }
+  }
+
+  private fun cancelConnectTimeout() {
+    connectTimeoutTask?.cancel()
+    connectTimeoutTask = null
+  }
+
+  private fun onConnectTimeout() {
+    connectTimeoutTask = null
+    if (host.isDestroyed || !host.isLaunchSettled) {
+      cancelReconnect()
+      return
+    }
+    if (binding.isServiceConnected || !binding.isAwaitingConnection) {
+      return
+    }
+    Log.w(TAG, "Timed out waiting for the reconnected Custom Tabs service.")
+    binding.unbind()
+    if (reconnecting) {
+      handleReconnectFailure()
+    } else {
+      beginReconnectCycle()
+    }
+  }
+
+  private fun handleReconnectFailure() {
+    if (!reconnecting) return
+    if (host.isDestroyed || !host.isLaunchSettled) {
+      cancelReconnect()
+      return
+    }
+    reportPostLaunchDisconnectIfNeeded()
+    if (!backoff.schedule() && !backoff.isExhausted) {
+      reconnecting = false
+    }
+  }
+
+  private fun reportPostLaunchDisconnectIfNeeded() {
+    if (host.isLaunchSettled && !disconnectReported) {
+      disconnectReported = true
+      host.onServiceDisconnectedAfterLaunch()
+    }
+  }
+
+  private fun onReconnectExhausted() {
+    cancelConnectTimeout()
+    binding.unbind()
+    reconnecting = false
+    val message = "Could not reconnect to the browser's Custom Tabs service after " +
+      "${ServiceReconnectPolicy.MAX_ATTEMPTS} attempts."
+    Log.w(TAG, message)
+    if (!host.isDestroyed) {
+      host.onServiceReconnectExhausted(message, null)
+    }
+  }
+
+  private fun cancelReconnect() {
+    cancelConnectTimeout()
+    backoff.cancel()
+    reconnecting = false
   }
 
   /**
@@ -306,6 +476,10 @@ internal class TwaBrowserConnection(
   }
 
   fun unbind() {
+    cancelConnectTimeout()
+    backoff.reset()
+    reconnecting = false
+    disconnectReported = false
     binding.unbind()
     sessions.clear()
     initialSessionCallback = null

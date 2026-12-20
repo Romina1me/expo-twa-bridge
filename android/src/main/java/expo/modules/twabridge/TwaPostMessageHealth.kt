@@ -28,6 +28,21 @@ internal data class PostMessageChannelSnapshot(
     get() = enabled && channelReady && !channelClosedEmitted && !channelErrorEmitted
 }
 
+/** Health problems that the PostMessage state machine can classify. */
+internal enum class PostMessageHealthIssue {
+  VALIDATION_FAILED,
+  CHANNEL_ERROR,
+  STALE_MESSAGE_PORT,
+  SERVICE_DISCONNECTED,
+  SESSION_MISSING,
+  VALIDATION_TIMEOUT,
+  CHANNEL_INIT_TIMEOUT,
+  RECOVERY_STALLED,
+  INCONSISTENT_STATE,
+  SESSION_RECOVERY_PENDING,
+  CHANNEL_NOT_REQUESTED
+}
+
 internal fun resolvePostMessageStatus(
   snapshot: PostMessageChannelSnapshot
 ): PostMessageChannelStatus = when {

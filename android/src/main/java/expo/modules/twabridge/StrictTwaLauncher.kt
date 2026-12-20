@@ -57,10 +57,12 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var timeline = LaunchTimeline()
 
   private val postMessageChannel: TwaPostMessageChannel = TwaPostMessageChannel(
+    scheduler = HandlerTwaScheduler(handler),
     sessionProvider = { browserConnection.session },
     callbackProvider = { callback },
     launchSettledProvider = { launchSettled },
-    destroyedProvider = { destroyed }
+    destroyedProvider = { destroyed },
+    onRecoveryRequired = { reason -> serviceReconnectCoordinator.recoverAutomatically(reason) }
   )
 
   private val navigationMonitor: TwaNavigationMonitor = TwaNavigationMonitor(
@@ -70,6 +72,10 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
       override val timeline: LaunchTimeline
         get() = this@StrictTwaLauncher.timeline
+
+      override fun onNavigationStarted() {
+        postMessageChannel.onNavigationStarted()
+      }
 
       override fun onNavigationFinished() {
         postMessageChannel.onNavigationFinished()
@@ -147,6 +153,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private val browserConnection: TwaBrowserConnection = TwaBrowserConnection(
     appContext = activity.applicationContext,
     timelineProvider = { timeline },
+    scheduler = HandlerTwaScheduler(handler),
     host = object : TwaBrowserConnection.Host {
       override val isLaunchSettled: Boolean
         get() = this@StrictTwaLauncher.launchSettled
@@ -164,6 +171,12 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
       override fun onServiceDisconnectedAfterLaunch() {
         postMessageChannel.onServiceDisconnected()
+      }
+
+      override fun onServiceReconnectExhausted(message: String, cause: Throwable?) {
+        if (postMessageChannel.isEnabled()) {
+          postMessageChannel.recoveryFailed(message, cause)
+        }
       }
 
       override fun onConnectFailure(message: String, cause: Throwable?) {
@@ -324,7 +337,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
    * so a Promise is never abandoned.
    */
   fun destroy() {
-    val wasChannelActive = postMessageChannel.destroy()
+    postMessageChannel.destroy()
     val wasPending = !launchSettled
 
     destroyed = true
@@ -341,10 +354,6 @@ internal class StrictTwaLauncher(private val activity: Activity) {
         null,
         fallbackEligible = false
       )
-    }
-
-    if (wasChannelActive) {
-      postMessageChannel.emitChannelClosed()
     }
 
     callback = null

@@ -1,213 +1,297 @@
 package expo.modules.twabridge
 
-import android.net.Uri
-import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsService
 import androidx.browser.customtabs.CustomTabsSession
 
 /**
  * Owns the PostMessage channel state and its lifecycle: origin validation,
- * channel requests, navigation-driven reconnects and service recovery.
+ * channel requests, navigation-driven reconnects, health checks and timers.
  *
- * All transitions are event-driven. There are no channel timeout or grace
- * timers: a channel is requested when validation and navigation (or a recovery
- * session) say it is safe to request one, and readiness is reported only by the
- * browser's `onMessageChannelReady` callback.
+ * The state flags live in [TwaPostMessageState], validation in
+ * [TwaPostMessageValidation], recovery in [TwaPostMessageRecovery] and the
+ * one-shot deadlines in [TwaPostMessageDeadlines]. All public entry points are
+ * synchronized on this instance; the collaborators are only called while that
+ * lock is held.
  */
 internal class TwaPostMessageChannel(
-  private val sessionProvider: () -> CustomTabsSession?,
+  private val scheduler: TwaScheduler,
+  private val sessionProvider: () -> Any?,
   private val callbackProvider: () -> StrictTwaLauncher.Callback?,
   private val launchSettledProvider: () -> Boolean,
-  private val destroyedProvider: () -> Boolean
+  private val destroyedProvider: () -> Boolean,
+  private val clock: () -> Long = { SystemClock.elapsedRealtime() },
+  private val onRecoveryRequired: (String) -> Unit = {},
+  private val sessionAdapter: (Any?) -> TwaPostMessageSession? = ::defaultSessionAdapter
 ) {
-  private var sourceOrigin: String? = null
-  private var targetOrigin: String? = null
-  private var autoReconnect = false
-  private var validationRequested = false
-  private var validationComplete = false
-  private var validated = false
-  private var navigationFinished = false
-  private var channelRequested = false
-  private var channelReady = false
-  private var channelErrorEmitted = false
-  private var channelClosedEmitted = false
+  private val state = TwaPostMessageState()
 
-  /**
-   * A disconnect in the gap after a navigation closed the old port must not
-   * report the same channel as closed twice. The flag clears only once a fresh
-   * channel becomes ready.
-   */
-  private var channelCloseReportedUntilReady = false
+  private val deadlines = TwaPostMessageDeadlines(
+    scheduler = scheduler,
+    clock = clock,
+    onValidationTimeout = { handleValidationTimeout() },
+    onChannelTimeout = { handleChannelTimeout() },
+    onRecoveryWatchdog = { handleRecoveryWatchdog() }
+  )
 
-  /**
-   * Set when a disconnect, failed validation or foreground check leaves the
-   * channel in a state the next reconnect or resume should rebuild.
-   */
-  private var pendingServiceRecovery = false
-  private var sessionRecoveryInProgress = false
+  private val recovery = TwaPostMessageRecovery(
+    state = state,
+    deadlines = deadlines,
+    callbackProvider = callbackProvider,
+    launchSettledProvider = launchSettledProvider,
+    destroyedProvider = destroyedProvider,
+    onRecoveryRequired = { reason -> onRecoveryRequired(reason) },
+    emitClosed = { emitChannelClosed() },
+    emitError = { code, message, cause -> emitChannelError(code, message, cause) }
+  )
 
-  /** Resets every channel fact for a new launch. Never reports events. */
-  fun reset(sourceOrigin: String?, targetOrigin: String?, autoReconnect: Boolean) {
-    this.sourceOrigin = sourceOrigin
-    this.targetOrigin = targetOrigin
-    this.autoReconnect = autoReconnect
-    validationRequested = false
-    validationComplete = false
-    validated = false
-    navigationFinished = false
-    channelRequested = false
-    channelReady = false
-    channelErrorEmitted = false
-    channelClosedEmitted = false
-    channelCloseReportedUntilReady = false
-    pendingServiceRecovery = false
-    sessionRecoveryInProgress = false
+  private val validation = TwaPostMessageValidation(
+    state = state,
+    deadlines = deadlines,
+    destroyedProvider = destroyedProvider,
+    emitError = { code, message, cause -> emitChannelError(code, message, cause) },
+    onValidated = { maybeRequestChannel() },
+    onTimeoutRecovery = { reason -> recovery.handleTimeoutRecovery(reason) }
+  )
+
+  private fun isDestroyed(): Boolean = destroyedProvider() || state.terminated
+
+  private fun resolveSession(): TwaPostMessageSession? {
+    val current = sessionProvider() ?: return null
+    return try {
+      sessionAdapter(current)
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not adapt the browser PostMessage session.", error)
+      null
+    }
   }
 
-  fun isEnabled(): Boolean = sourceOrigin != null && targetOrigin != null
+  private fun sessionMatchesLocked(current: TwaPostMessageSession): Boolean =
+    state.channelSessionIdentity != null &&
+      current.identity === state.channelSessionIdentity
 
-  fun isReady(): Boolean = channelReady && !channelClosedEmitted
+  /** Resets every channel fact for a new launch. Never reports events. */
+  @Synchronized
+  fun reset(sourceOrigin: String?, targetOrigin: String?, autoReconnect: Boolean) {
+    deadlines.cancelAll()
+    state.reset(sourceOrigin, targetOrigin, autoReconnect)
+  }
 
-  fun isRecoveryInProgress(): Boolean = sessionRecoveryInProgress
+  @Synchronized
+  fun isEnabled(): Boolean = state.enabled(isDestroyed())
 
-  fun status(): PostMessageChannelStatus = when {
-    !isEnabled() -> PostMessageChannelStatus.DISABLED
-    sessionRecoveryInProgress -> PostMessageChannelStatus.RECOVERING
-    pendingServiceRecovery -> PostMessageChannelStatus.SESSION_INVALIDATED
-    isReady() -> PostMessageChannelStatus.CHANNEL_READY
-    validationComplete && !validated -> PostMessageChannelStatus.VALIDATION_FAILED
-    channelErrorEmitted -> PostMessageChannelStatus.CHANNEL_FAILED
-    channelRequested -> PostMessageChannelStatus.CHANNEL_PENDING
-    channelClosedEmitted -> PostMessageChannelStatus.CHANNEL_CLOSED
-    validationRequested && !validationComplete -> PostMessageChannelStatus.VALIDATION_PENDING
-    else -> PostMessageChannelStatus.IDLE
+  @Synchronized
+  fun isReady(): Boolean = state.ready(isDestroyed())
+
+  @Synchronized
+  fun isRecoveryInProgress(): Boolean = state.sessionRecoveryInProgress
+
+  @Synchronized
+  fun status(): PostMessageChannelStatus =
+    resolvePostMessageStatus(state.snapshot(isDestroyed()))
+
+  /**
+   * Classifies the channel against the live service/session state without
+   * mutating anything. Foreground recovery uses this to avoid duplicate work.
+   */
+  @Synchronized
+  fun healthIssue(
+    serviceConnected: Boolean,
+    sessionAvailable: Boolean
+  ): PostMessageHealthIssue? {
+    val snapshot = state.snapshot(isDestroyed())
+    val current = resolveSession()
+    val sessionIdentityMatches = state.channelSessionIdentity != null &&
+      current != null &&
+      current.identity === state.channelSessionIdentity
+    val now = clock()
+    return resolvePostMessageHealthIssue(
+      snapshot = snapshot,
+      launchSettled = launchSettledProvider(),
+      serviceConnected = serviceConnected,
+      actualSessionAvailable = sessionAvailable,
+      sessionIdentityMatches = sessionIdentityMatches,
+      validationOverdue = deadlines.isValidationOverdue(now),
+      channelOverdue = deadlines.isChannelOverdue(now),
+      recoveryOverdue = deadlines.isRecoveryOverdue(now)
+    )
   }
 
   /** Sends a message through the existing session, or null when not ready. */
+  @Synchronized
   fun postMessage(message: String): Int? {
-    if (!channelReady || channelClosedEmitted) {
+    if (!state.ready(isDestroyed())) {
       return null
     }
-    val currentSession = sessionProvider() ?: return null
-    return currentSession.postMessage(message, null)
-  }
-
-  fun submitValidation(currentSession: CustomTabsSession) {
-    if (!isEnabled() || validationRequested || validationComplete) {
-      return
-    }
-    val sourceOrigin = sourceOrigin ?: return
-    validationRequested = true
-    val submitted = try {
-      currentSession.validateRelationship(
-        CustomTabsService.RELATION_USE_AS_ORIGIN,
-        Uri.parse(sourceOrigin),
-        null
+    val current = resolveSession()
+    if (current == null || !sessionMatchesLocked(current)) {
+      recovery.handleChannelFailure(
+        "The PostMessage session changed; rebuilding the channel."
       )
+      return null
+    }
+
+    val result = try {
+      current.postMessage(message)
     } catch (error: Exception) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        error.message ?: "The browser rejected PostMessage origin validation for $sourceOrigin.",
-        error
+      Log.w(TAG, "Sending a PostMessage failed.", error)
+      recovery.handleChannelFailure(
+        error.message ?: "Sending a PostMessage failed."
       )
-      false
+      return null
     }
-    if (!submitted && !channelErrorEmitted) {
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "The browser rejected PostMessage origin validation for $sourceOrigin.",
-        null
+    if (result != CustomTabsService.RESULT_SUCCESS) {
+      recovery.handleChannelFailure(
+        "The browser rejected the PostMessage (result=$result)."
       )
     }
+    return result
   }
 
+  /** Submits origin validation using an already adapted PostMessage session. */
+  @Synchronized
+  fun submitValidation(currentSession: TwaPostMessageSession) {
+    if (!state.enabled(isDestroyed())) {
+      return
+    }
+    validation.submit(currentSession)
+  }
+
+  /** Submits origin validation for a browser `CustomTabsSession`. */
+  @Synchronized
+  fun submitValidation(currentSession: CustomTabsSession) {
+    if (!state.enabled(isDestroyed())) {
+      return
+    }
+    val adapted = try {
+      sessionAdapter(currentSession)
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not adapt the browser PostMessage session.", error)
+      null
+    } ?: return
+    validation.submit(adapted)
+  }
+
+  @Synchronized
   fun onValidationResult(origin: String, validated: Boolean) {
-    val sourceOrigin = sourceOrigin ?: return
-    if (!origin.equals(sourceOrigin, ignoreCase = true) || validationComplete) {
-      return
-    }
-
-    validationComplete = true
-    this.validated = validated
-    Log.i(TAG, "PostMessage use_as_origin result for $origin: validated=$validated")
-
-    if (!validated) {
-      pendingServiceRecovery = false
-      emitChannelError(
-        "ERR_TWA_POSTMESSAGE_VERIFICATION_FAILED",
-        "Digital Asset Links verification failed for $origin with the " +
-          "delegate_permission/common.use_as_origin relation required by PostMessage.",
-        null
-      )
-      return
-    }
-
-    maybeRequestChannel()
+    validation.onResult(origin, validated)
   }
 
+  @Synchronized
+  fun onNavigationStarted() {
+    if (!state.enabled(isDestroyed())) {
+      return
+    }
+    state.navigationFinished = false
+    state.navigationStartedWhileActive = true
+
+    if (state.channelReady) {
+      // A cross-document navigation discards the document's MessagePort.
+      emitChannelClosed()
+      state.channelReady = false
+      state.channelSessionIdentity = null
+    }
+    if (state.channelRequested) {
+      // The request belonged to the previous document; the next FINISHED
+      // navigation re-arms it with a fresh deadline.
+      deadlines.cancelChannel()
+      state.channelRequested = false
+      state.channelSessionIdentity = null
+    }
+  }
+
+  @Synchronized
   fun onNavigationFinished() {
-    navigationFinished = true
-    val currentSession = sessionProvider()
-    if (isEnabled() && currentSession != null && !validated && channelErrorEmitted) {
-      // A later navigation is a fresh opportunity to validate the origin. The
-      // previous failure is not terminal; reset it and try once on the current
-      // session instead of waiting for a foreground event.
-      validationRequested = false
-      validationComplete = false
-      validated = false
-      channelErrorEmitted = false
-      submitValidation(currentSession)
+    if (!state.enabled(isDestroyed())) {
       return
     }
-    if (isEnabled() &&
-      currentSession != null &&
-      validated &&
-      channelErrorEmitted &&
-      !channelRequested &&
-      !channelReady
-    ) {
-      // Validation succeeded earlier but the channel request failed. A new
-      // navigation re-arms the request once, without creating a new session.
-      channelErrorEmitted = false
-      channelClosedEmitted = false
-      maybeRequestChannel()
-      return
-    }
-    if (shouldReconnect()) {
-      reconnectChannel()
-    } else {
-      maybeRequestChannel()
-    }
-  }
+    state.navigationFinished = true
+    val current = resolveSession()
 
-  /** Called once the launch has settled so a previously completed validation
-   * can request its channel without waiting for another navigation event. */
-  fun onLaunchSettled() {
+    if (!state.validated &&
+      state.channelErrorEmitted &&
+      current != null &&
+      !state.sessionRecoveryInProgress
+    ) {
+      // A failed or synchronously rejected validation gets a fresh attempt on
+      // a later navigation instead of staying permanently failed.
+      validation.clear()
+      state.channelErrorEmitted = false
+      state.channelClosedEmitted = false
+      state.channelCloseReportedUntilReady = false
+      state.pendingServiceRecovery = false
+      validation.submit(current)
+      return
+    }
+
+    if (state.validated &&
+      state.channelErrorEmitted &&
+      !state.channelRequested &&
+      !state.channelReady
+    ) {
+      // Validation succeeded earlier but the channel request failed. A later
+      // navigation re-arms the request without creating a new session.
+      state.channelErrorEmitted = false
+      state.channelClosedEmitted = false
+      state.channelCloseReportedUntilReady = false
+      maybeRequestChannel()
+      return
+    }
+
+    if (state.channelClosedEmitted &&
+      state.autoReconnect &&
+      state.validated &&
+      !state.channelErrorEmitted
+    ) {
+      reconnectChannel()
+      return
+    }
+
     maybeRequestChannel()
   }
 
+  /**
+   * Called once the launch has settled so a completed validation (or a
+   * timeout that was deferred until launch settles) can request its channel
+   * without waiting for another navigation event.
+   */
+  @Synchronized
+  fun onLaunchSettled() {
+    recovery.consumeDeferredRecovery()
+    maybeRequestChannel()
+  }
+
+  @Synchronized
   fun onMessageChannelReady() {
-    if (
-      !isEnabled() ||
-      !channelRequested ||
-      channelReady ||
-      channelClosedEmitted ||
-      channelErrorEmitted
+    if (!state.enabled(isDestroyed()) ||
+      !state.channelRequested ||
+      state.channelReady ||
+      state.channelClosedEmitted ||
+      state.channelErrorEmitted
     ) {
       return
     }
 
-    channelCloseReportedUntilReady = false
-    channelReady = true
-    pendingServiceRecovery = false
-    sessionRecoveryInProgress = false
+    deadlines.cancelAll()
+    state.channelRequested = false
+    state.channelReady = true
+    state.channelCloseReportedUntilReady = false
+    recovery.onChannelReady()
     Log.i(TAG, "PostMessage channel ready.")
     callbackProvider()?.onChannelReady()
   }
 
+  @Synchronized
   fun onPostMessage(message: String) {
-    if (!isEnabled() || !channelReady || channelClosedEmitted) {
+    if (!state.ready(isDestroyed())) {
+      return
+    }
+    val current = resolveSession()
+    if (current == null || !sessionMatchesLocked(current)) {
+      recovery.handleChannelFailure(
+        "Received a PostMessage from a stale browser session."
+      )
       return
     }
 
@@ -216,27 +300,36 @@ internal class TwaPostMessageChannel(
   }
 
   /**
-   * Marks the channel for recovery without reporting it as closed. The
-   * browser session is gone, but the app-level channel is restored silently
-   * when the service reconnects or the host returns to the foreground.
+   * Marks the channel for recovery when the browser service disconnects and
+   * reports the interruption once. The session is rebuilt on the next service
+   * connection or foreground check.
    */
+  @Synchronized
   fun onServiceDisconnected() {
-    val hadChannelState = channelReady ||
-      channelRequested ||
-      validationRequested ||
-      validationComplete ||
-      channelErrorEmitted ||
-      channelClosedEmitted
-    channelReady = false
-    sessionRecoveryInProgress = false
-    callbackProvider()?.onServiceDisconnected()
-
-    pendingServiceRecovery = isEnabled() &&
-      !destroyedProvider() &&
+    if (isDestroyed()) {
+      return
+    }
+    val hadChannelState = state.channelReady ||
+      state.channelRequested ||
+      state.validationRequested ||
+      state.validationComplete ||
+      state.channelErrorEmitted ||
+      state.channelClosedEmitted
+    deadlines.cancelAll()
+    if (state.channelReady || state.channelRequested) {
+      emitChannelClosed()
+    }
+    state.channelReady = false
+    state.channelRequested = false
+    state.channelSessionIdentity = null
+    state.sessionRecoveryInProgress = false
+    state.pendingServiceRecovery = state.enabled(isDestroyed()) &&
       callbackProvider() != null &&
       launchSettledProvider() &&
-      (hadChannelState || navigationFinished)
-    if (pendingServiceRecovery) {
+      (hadChannelState || state.navigationFinished)
+    callbackProvider()?.onServiceDisconnected()
+
+    if (state.pendingServiceRecovery) {
       Log.i(
         TAG,
         "The PostMessage channel was interrupted by the disconnect; it will be " +
@@ -245,196 +338,212 @@ internal class TwaPostMessageChannel(
     }
   }
 
+  @Synchronized
   fun shouldRecoverSessionAfterDisconnect(): Boolean =
-    PostMessageServiceRecoveryPolicy.shouldRecover(
-      PostMessageServiceRecoveryState(
-        channelInterrupted = pendingServiceRecovery,
-        launchSettled = launchSettledProvider(),
-        postMessageEnabled = isEnabled(),
-        callbackAvailable = callbackProvider() != null,
-        destroyed = destroyedProvider()
-      )
-    )
+    recovery.shouldRecoverSessionAfterDisconnect()
 
   /**
    * Records that a live session/service is no longer usable and asks the next
    * service connection to rebuild it.
    */
-  fun markServiceRecoveryNeeded(): Boolean {
-    if (!isEnabled() ||
-      destroyedProvider() ||
-      !launchSettledProvider() ||
-      callbackProvider() == null
-    ) {
-      return false
-    }
-    pendingServiceRecovery = true
-    return true
-  }
+  @Synchronized
+  fun markServiceRecoveryNeeded(): Boolean =
+    recovery.markServiceRecoveryNeeded()
 
+  @Synchronized
   fun needsForegroundRecovery(
     serviceConnected: Boolean,
     sessionAvailable: Boolean
-  ): Boolean =
-    PostMessageForegroundPolicy.shouldRecover(
-      PostMessageForegroundState(
-        launchSettled = launchSettledProvider(),
-        postMessageEnabled = isEnabled(),
-        callbackAvailable = callbackProvider() != null,
-        destroyed = destroyedProvider(),
-        serviceConnected = serviceConnected,
-        sessionAvailable = sessionAvailable,
-        channelReady = isReady(),
-        channelRequested = channelRequested,
-        channelErrored = channelErrorEmitted,
-        channelClosed = channelClosedEmitted && !channelErrorEmitted,
-        validationPending = validationRequested && !validationComplete,
-        validationFailed = validationComplete && !validated,
-        navigationFinished = navigationFinished,
-        recoveryInProgress = sessionRecoveryInProgress
-      )
+  ): Boolean = PostMessageForegroundPolicy.shouldRecover(
+    PostMessageForegroundState(
+      launchSettled = launchSettledProvider(),
+      postMessageEnabled = state.enabled(isDestroyed()),
+      callbackAvailable = callbackProvider() != null,
+      destroyed = isDestroyed(),
+      serviceConnected = serviceConnected,
+      sessionAvailable = sessionAvailable,
+      channelReady = state.ready(isDestroyed()),
+      channelRequested = state.channelRequested,
+      channelErrored = state.channelErrorEmitted,
+      channelClosed = state.channelClosedEmitted && !state.channelErrorEmitted,
+      validationPending = state.validationRequested && !state.validationComplete,
+      validationFailed = state.validationComplete && !state.validated,
+      navigationFinished = state.navigationFinished,
+      recoveryInProgress = state.sessionRecoveryInProgress
     )
+  )
+
+  @Synchronized
+  fun beginRecovery(): Boolean = recovery.beginRecovery()
 
   /**
-   * Clears the channel state that belonged to the disconnected session while
-   * keeping page-level facts (`navigationFinished`). Every failure latch is
-   * cleared because the new attempt gets a fresh session and validation result.
+   * Restarts a recovery whose browser session disappeared before it could
+   * finish. Normal callers use [beginRecovery]; this is only for replacing a
+   * recovery that can no longer complete with the old session.
    */
-  fun beginRecovery(): Boolean {
-    if (!isEnabled() || destroyedProvider() || !launchSettledProvider()) {
-      return false
-    }
-    pendingServiceRecovery = false
-    sessionRecoveryInProgress = true
-    channelReady = false
-    channelRequested = false
-    channelClosedEmitted = false
-    channelErrorEmitted = false
-    validationRequested = false
-    validationComplete = false
-    validated = false
-    return true
-  }
+  @Synchronized
+  fun restartRecovery(): Boolean = recovery.beginRecovery(allowRestart = true)
 
+  @Synchronized
+  fun beginAutomaticRecovery(reason: String): Boolean =
+    recovery.beginAutomaticRecovery(reason)
+
+  @Synchronized
   fun recoveryFailed(message: String, cause: Throwable?) {
-    sessionRecoveryInProgress = false
-    if (!isEnabled()) {
-      pendingServiceRecovery = false
-      return
-    }
-    if (!channelErrorEmitted) {
-      // A navigation close is separate from a failed recovery.
-      channelClosedEmitted = false
-      emitChannelError("ERR_TWA_POSTMESSAGE_UNAVAILABLE", message, cause)
-    }
-    pendingServiceRecovery = !destroyedProvider() &&
-      callbackProvider() != null &&
-      launchSettledProvider()
+    recovery.recoveryFailed(message, cause)
   }
 
   /**
-   * Stops the channel for destruction and returns whether it had been active,
-   * so the caller can decide to report `onChannelClosed`.
+   * Stops the channel for destruction, reports an active channel closed once,
+   * cancels all scheduled work and returns whether a channel was active.
    */
+  @Synchronized
   fun destroy(): Boolean {
-    val wasChannelActive = isEnabled() && (channelReady || channelRequested)
-    pendingServiceRecovery = false
-    sessionRecoveryInProgress = false
-    channelReady = false
-    return wasChannelActive
+    val wasActive = state.enabled(isDestroyed()) &&
+      (state.channelReady || state.channelRequested)
+    if (wasActive) {
+      emitChannelClosed()
+    }
+    deadlines.cancelAll()
+    state.terminated = true
+    state.sourceOrigin = null
+    state.targetOrigin = null
+    state.pendingServiceRecovery = false
+    state.sessionRecoveryInProgress = false
+    state.channelReady = false
+    state.channelRequested = false
+    state.channelSessionIdentity = null
+    state.validationRequested = false
+    state.validationComplete = false
+    state.validated = false
+    state.navigationFinished = false
+    state.navigationStartedWhileActive = false
+    state.channelErrorEmitted = false
+    state.channelClosedEmitted = false
+    state.channelCloseReportedUntilReady = false
+    state.deferredRecoveryReason = null
+    state.automaticRecoveryAttempts = 0
+    return wasActive
   }
 
+  @Synchronized
   fun emitChannelError(code: String, message: String, cause: Throwable?) {
-    if (channelErrorEmitted || channelClosedEmitted) {
+    if (!state.enabled(isDestroyed()) ||
+      state.channelErrorEmitted ||
+      state.channelClosedEmitted
+    ) {
       return
     }
-    channelErrorEmitted = true
-    sessionRecoveryInProgress = false
+    deadlines.cancelAll()
+    state.pendingServiceRecovery = false
+    state.sessionRecoveryInProgress = false
+    state.channelErrorEmitted = true
     Log.w(TAG, "$code: $message", cause)
     callbackProvider()?.onChannelError(code, message)
   }
 
+  @Synchronized
   fun emitChannelClosed() {
-    if (
-      channelClosedEmitted ||
-      channelErrorEmitted ||
-      channelCloseReportedUntilReady
+    if (isDestroyed() ||
+      state.channelClosedEmitted ||
+      state.channelErrorEmitted ||
+      state.channelCloseReportedUntilReady
     ) {
       return
     }
-    if (!channelReady && !channelRequested) {
+    if (!state.channelReady && !state.channelRequested) {
       return
     }
-    channelClosedEmitted = true
-    channelCloseReportedUntilReady = true
+    state.channelClosedEmitted = true
+    state.channelCloseReportedUntilReady = true
     Log.i(TAG, "PostMessage channel closed.")
     callbackProvider()?.onChannelClosed()
   }
 
-  private fun shouldReconnect(): Boolean =
-    PostMessageReconnectPolicy.shouldReconnect(
-      PostMessageChannelState(
-        autoReconnect = autoReconnect,
-        launchSettled = launchSettledProvider(),
-        postMessageEnabled = isEnabled(),
-        validated = validated,
-        channelReady = channelReady,
-        channelErrored = channelErrorEmitted
-      )
-    )
+  private fun handleValidationTimeout() {
+    synchronized(this) {
+      if (!state.enabled(isDestroyed())) return
+      validation.onTimeout()
+    }
+  }
 
-  /**
-   * Re-requests the PostMessage channel for the document loaded by the
-   * navigation that just finished. The browser discarded the old port, so
-   * `onChannelClosed` is reported before the new `onChannelReady`.
-   */
+  private fun handleChannelTimeout() {
+    synchronized(this) {
+      if (!state.enabled(isDestroyed()) ||
+        !state.channelRequested ||
+        state.channelReady
+      ) {
+        return
+      }
+      val reason = "PostMessage channel did not become ready via " +
+        "onMessageChannelReady in time."
+      Log.w(TAG, reason)
+      recovery.handleTimeoutRecovery(reason)
+    }
+  }
+
+  private fun handleRecoveryWatchdog() {
+    synchronized(this) {
+      if (!state.enabled(isDestroyed()) || !state.sessionRecoveryInProgress) {
+        return
+      }
+      val reason = "PostMessage channel recovery did not complete in time."
+      Log.w(TAG, reason)
+      recovery.handleTimeoutRecovery(reason)
+    }
+  }
+
   private fun reconnectChannel() {
-    if (!shouldReconnect()) {
+    if (!state.autoReconnect ||
+      !launchSettledProvider() ||
+      !state.validated ||
+      state.channelErrorEmitted
+    ) {
       maybeRequestChannel()
       return
     }
-
     Log.i(TAG, "PostMessage channel closed by navigation; reconnecting.")
-    emitChannelClosed()
-    channelReady = false
-    channelRequested = false
-    channelClosedEmitted = false
+    state.channelClosedEmitted = false
+    state.channelRequested = false
+    state.channelErrorEmitted = false
     requestChannel()
   }
 
   private fun maybeRequestChannel() {
-    if (
-      !launchSettledProvider() ||
-      channelRequested ||
-      channelReady ||
-      channelErrorEmitted ||
-      channelClosedEmitted
+    if (!launchSettledProvider() ||
+      state.channelRequested ||
+      state.channelReady ||
+      state.channelErrorEmitted ||
+      state.channelClosedEmitted
     ) {
       return
     }
-    if (!isEnabled() || !validated) {
+    if (!state.enabled(isDestroyed()) || !state.validated) {
       return
     }
-    if (!navigationFinished && !sessionRecoveryInProgress) {
+    if (!state.navigationFinished && !state.sessionRecoveryInProgress) {
       return
     }
     requestChannel()
   }
 
   private fun requestChannel() {
-    val currentSession = sessionProvider() ?: return
-    val sourceOrigin = sourceOrigin ?: return
-    val targetOrigin = targetOrigin ?: return
-
-    channelRequested = true
-    val accepted = try {
-      currentSession.requestPostMessageChannel(
-        Uri.parse(sourceOrigin),
-        Uri.parse(targetOrigin),
-        Bundle()
+    val current = resolveSession()
+    if (current == null) {
+      recovery.handleChannelFailure(
+        "The browser session is unavailable for the PostMessage channel."
       )
+      return
+    }
+    val sourceOrigin = state.sourceOrigin ?: return
+    val targetOrigin = state.targetOrigin ?: return
+
+    state.channelRequested = true
+    val accepted = try {
+      current.requestPostMessageChannel(sourceOrigin, targetOrigin)
     } catch (error: Exception) {
-      channelRequested = false
+      deadlines.cancelChannel()
+      state.channelRequested = false
       emitChannelError(
         "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
         error.message ?: "The browser rejected the PostMessage channel request.",
@@ -444,7 +553,8 @@ internal class TwaPostMessageChannel(
     }
 
     if (!accepted) {
-      channelRequested = false
+      deadlines.cancelChannel()
+      state.channelRequested = false
       emitChannelError(
         "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
         "The browser rejected the PostMessage channel request. Ensure " +
@@ -455,14 +565,23 @@ internal class TwaPostMessageChannel(
       return
     }
 
+    state.channelSessionIdentity = current.identity
+    deadlines.armChannel()
     Log.i(
       TAG,
       "Requested PostMessage channel: source=$sourceOrigin target=$targetOrigin" +
-        if (sessionRecoveryInProgress) " (recovery)" else ""
+        if (state.sessionRecoveryInProgress) " (recovery)" else ""
     )
   }
 
   private companion object {
     const val TAG = "ExpoTwaBridge"
+
+    fun defaultSessionAdapter(session: Any?): TwaPostMessageSession? = when (session) {
+      null -> null
+      is TwaPostMessageSession -> session
+      is CustomTabsSession -> session.asPostMessageSession()
+      else -> null
+    }
   }
 }
