@@ -280,14 +280,39 @@ Same-document navigations — `history.pushState`, in-page routes, hash changes 
 keep the existing channel and do not trigger a reconnect.
 
 Without `autoReconnect` (the default) the channel is created once per launch and
-stays closed after a navigation; relaunch to get a new one. A channel that failed
-terminally is never retried automatically.
+stays closed after a navigation; relaunch to get a new one. Failed origin
+validation can be retried by a later navigation, foreground resume or service
+reconnect.
 
 If the Custom Tabs service disconnects and Android later reconnects it, the
 module creates a new session and reopens the channel for the page that is still
 showing, then emits `onChannelReady` again. This is independent of
 `autoReconnect` and does not relaunch the TWA. If the browser process took the
 page down with it, relaunch instead.
+
+### Recovery and timeouts
+
+The channel stays event-driven, with bounded safety nets for a browser that
+stops responding:
+
+- Origin validation and channel initialization each have an 8-second deadline,
+  and a recovery attempt has a 12-second watchdog.
+- A timed-out channel, a rejected send, a changed session or a message from a
+  stale port invalidates the old channel and triggers automatic recovery. At
+  most three automatic recovery attempts are made; if they are exhausted the
+  channel reports `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops retrying
+  automatically until a foreground resume or a new launch.
+- If the Custom Tabs service disconnects after launch, reconnect attempts use
+  bounded exponential backoff (500 ms, 1 s, 2 s, 4 s, 8 s) with an 8-second
+  connect timeout per attempt. After five failed attempts the module emits one
+  `ERR_TWA_POSTMESSAGE_UNAVAILABLE` channel error and stops binding until the
+  app returns to the foreground. Returning to the foreground audits the channel
+  health and restores a missing session or pending channel without duplicating
+  an in-flight request; if a session disappears mid-recovery, recovery restarts
+  against the new session instead of waiting for the watchdog.
+
+The navigation diagnostics still do not emit a synthetic timeout event and
+never change the `launch()` result based on navigation timing.
 
 ### Listeners
 
@@ -473,7 +498,9 @@ Install the app, then for each row launch from a cold start (force-stop the app
 | Relaunch 10 times in a row | No escalation: every call settles, none hangs |
 | PostMessage enabled, `autoReconnect` off | `onChannelReady`, then `onChannelClosed` after a cross-document navigation |
 | PostMessage enabled, `autoReconnect` on | `onChannelClosed` then a second `onChannelReady` after navigation |
-| Force-stop Chrome while the TWA is foregrounded | `onServiceDisconnected` fires; the page state is whatever Chrome left |
+| Force-stop Chrome while the TWA is foregrounded | `onServiceDisconnected` fires; the page state is whatever Chrome left. If the service returns, bounded reconnect attempts restore the PostMessage channel |
+| PostMessage enabled, browser never calls `onMessageChannelReady` | After the 8-second channel deadline the module retries recovery up to three times, then emits `onChannelError` with `ERR_TWA_POSTMESSAGE_UNAVAILABLE` |
+| Custom Tabs service disconnects and cannot be rebound | Retries follow the 500 ms to 8 s backoff, then one `ERR_TWA_POSTMESSAGE_UNAVAILABLE` error is reported after five attempts |
 
 Watch the module's own log for what the app side observed:
 
@@ -527,8 +554,9 @@ Common causes:
   re-establishes the channel after those navigations. Independently of that
   option, when Android reconnects the Custom Tabs service after a disconnect,
   the module rebuilds the session and reopens the channel for the existing
-  page. A channel that failed verification is never retried, and a browser
-  process that took the page down with it still needs a relaunch.
+  page. Channel recovery and service reconnects are bounded (three channel
+  recovery attempts and five service reconnect attempts); a browser process
+  that took the page down with it still needs a relaunch.
 - Messages sent before `onChannelReady` are rejected, not queued.
 - The WebView fallback has no PostMessage channel and is never reported as
   verified. It is only used for browser, session, and launch problems.
