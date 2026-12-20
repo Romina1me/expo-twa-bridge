@@ -22,6 +22,7 @@ internal class TwaPostMessageChannel(
   private val launchSettledProvider: () -> Boolean,
   private val destroyedProvider: () -> Boolean,
   private val clock: () -> Long = { SystemClock.elapsedRealtime() },
+  private val isDeviceInteractive: () -> Boolean = { true },
   private val onRecoveryRequired: (String) -> Unit = {},
   private val sessionAdapter: (Any?) -> TwaPostMessageSession? = ::defaultSessionAdapter
 ) {
@@ -41,6 +42,7 @@ internal class TwaPostMessageChannel(
     callbackProvider = callbackProvider,
     launchSettledProvider = launchSettledProvider,
     destroyedProvider = destroyedProvider,
+    isDeviceInteractive = isDeviceInteractive,
     onRecoveryRequired = { reason -> onRecoveryRequired(reason) },
     emitClosed = { emitChannelClosed() },
     emitError = { code, message, cause -> emitChannelError(code, message, cause) }
@@ -76,6 +78,7 @@ internal class TwaPostMessageChannel(
   fun reset(sourceOrigin: String?, targetOrigin: String?, autoReconnect: Boolean) {
     deadlines.cancelAll()
     state.reset(sourceOrigin, targetOrigin, autoReconnect)
+    validation.clear()
   }
 
   @Synchronized
@@ -377,6 +380,22 @@ internal class TwaPostMessageChannel(
   fun beginRecovery(): Boolean = recovery.beginRecovery()
 
   /**
+   * Resumes a recovery that was deferred while the screen was off or locked.
+   * Returns true when a deferred recovery was started.
+   */
+  @Synchronized
+  fun onDeviceInteractive(): Boolean {
+    if (isDestroyed() ||
+      !state.enabled(isDestroyed()) ||
+      !isDeviceInteractive() ||
+      !launchSettledProvider()
+    ) {
+      return false
+    }
+    return recovery.consumeDeferredRecovery()
+  }
+
+  /**
    * Restarts a recovery whose browser session disappeared before it could
    * finish. Normal callers use [beginRecovery]; this is only for replacing a
    * recovery that can no longer complete with the old session.
@@ -413,9 +432,7 @@ internal class TwaPostMessageChannel(
     state.channelReady = false
     state.channelRequested = false
     state.channelSessionIdentity = null
-    state.validationRequested = false
-    state.validationComplete = false
-    state.validated = false
+    state.resetValidation()
     state.navigationFinished = false
     state.navigationStartedWhileActive = false
     state.channelErrorEmitted = false

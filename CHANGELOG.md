@@ -22,6 +22,13 @@
 - Align the Android library `version` / `versionName` with the npm package
   version and correct two reconnect test assertions that compared the original
   session's request count against zero instead of its initial open request.
+- Retry `use_as_origin` PostMessage validation up to three times on negative
+  results and synchronously rejected requests instead of failing on the first
+  attempt, matching `handle_all_urls`.
+- Defer PostMessage recovery while the screen is off or the device is locked so
+  sleeping sessions do not consume the automatic retry budget, and resume the
+  deferred recovery when the device unlocks even when the wrapper Activity is
+  behind the TWA and never receives a foreground callback.
 
 ## 0.1.5 (2026-12-19)
 

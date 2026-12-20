@@ -16,6 +16,7 @@ internal class TwaPostMessageState {
   var validationRequested = false
   var validationComplete = false
   var validated = false
+  var validationAttempts = 0
 
   var navigationFinished = false
   var navigationStartedWhileActive = false
@@ -38,14 +39,19 @@ internal class TwaPostMessageState {
   fun ready(destroyed: Boolean): Boolean =
     enabled(destroyed) && channelReady && !channelClosedEmitted && !channelErrorEmitted
 
+  fun resetValidation() {
+    validationRequested = false
+    validationComplete = false
+    validated = false
+    validationAttempts = 0
+  }
+
   fun reset(sourceOrigin: String?, targetOrigin: String?, autoReconnect: Boolean) {
     this.sourceOrigin = sourceOrigin
     this.targetOrigin = targetOrigin
     this.autoReconnect = autoReconnect
     terminated = false
-    validationRequested = false
-    validationComplete = false
-    validated = false
+    resetValidation()
     navigationFinished = false
     navigationStartedWhileActive = false
     channelRequested = false
