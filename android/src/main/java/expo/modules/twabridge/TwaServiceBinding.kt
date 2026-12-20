@@ -108,12 +108,14 @@ internal class TwaServiceBinding(
     }
 
     connection = serviceConnection
+    isAwaitingConnection = true
     val accepted = try {
       binder(appContext, packageName, serviceConnection)
     } catch (error: Exception) {
       if (bindGeneration == generation) {
         connection = null
         generation += 1
+        isBound = false
         isAwaitingConnection = false
         listener.onBindFailed(error)
       }
@@ -125,13 +127,13 @@ internal class TwaServiceBinding(
     if (!accepted) {
       connection = null
       generation += 1
+      isBound = false
       isAwaitingConnection = false
       listener.onBindRejected()
       return
     }
 
     isBound = true
-    isAwaitingConnection = true
     Log.i(TAG, "Bound to the $packageName Custom Tabs service (priority preserved).")
   }
 

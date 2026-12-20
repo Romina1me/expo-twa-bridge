@@ -60,6 +60,7 @@ example/android/
 example/dist*/
 
 example/.expo/
+example/.env
 
 # Signing (never commit keystores or credentials)
 *.keystore
