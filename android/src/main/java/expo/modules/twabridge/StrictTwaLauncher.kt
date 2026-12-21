@@ -1,15 +1,22 @@
 package expo.modules.twabridge
 
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsService
 import androidx.browser.customtabs.CustomTabsSession
 import androidx.browser.trusted.TrustedWebActivityDisplayMode
+import androidx.core.content.ContextCompat
 
 /**
  * Orchestrates one launch attempt and owns the active browser connection.
@@ -55,6 +62,21 @@ internal class StrictTwaLauncher(private val activity: Activity) {
   private var callback: Callback? = null
   private var launchSettled = false
   private var timeline = LaunchTimeline()
+  private var interactivityReceiverRegistered = false
+
+  /**
+   * While the TWA is in front, the wrapper Activity is not resumed, so its
+   * foreground callback never fires on unlock. Watch the system unlock events
+   * to resume PostMessage recovery deferred while the screen was off.
+   */
+  private val interactivityReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (destroyed || !isDeviceInteractive()) {
+        return
+      }
+      onDeviceInteractive()
+    }
+  }
 
   private val postMessageChannel: TwaPostMessageChannel = TwaPostMessageChannel(
     scheduler = HandlerTwaScheduler(handler),
@@ -62,6 +84,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     callbackProvider = { callback },
     launchSettledProvider = { launchSettled },
     destroyedProvider = { destroyed },
+    isDeviceInteractive = { isDeviceInteractive() },
     onRecoveryRequired = { reason -> serviceReconnectCoordinator.recoverAutomatically(reason) }
   )
 
@@ -325,11 +348,69 @@ internal class StrictTwaLauncher(private val activity: Activity) {
 
   fun postMessage(message: String): Int? = postMessageChannel.postMessage(message)
 
+  fun onPostMessageDeliveryFailed(message: String) {
+    postMessageChannel.onPostMessageFailure(message)
+  }
+
   fun isPostMessageReady(): Boolean = postMessageChannel.isReady()
 
   /** Re-checks the PostMessage connection when the host returns to foreground. */
   fun onForeground() {
+    if (!isDeviceInteractive()) {
+      return
+    }
+    if (postMessageChannel.onDeviceInteractive()) {
+      return
+    }
     serviceReconnectCoordinator.onForeground()
+  }
+
+  private fun onDeviceInteractive() {
+    if (destroyed) {
+      return
+    }
+    if (postMessageChannel.onDeviceInteractive()) {
+      return
+    }
+    serviceReconnectCoordinator.onForeground()
+  }
+
+  private fun isDeviceInteractive(): Boolean {
+    val power = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val keyguard =
+      activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    return (power?.isInteractive ?: true) && (keyguard?.isKeyguardLocked != true)
+  }
+
+  private fun registerInteractivityReceiver() {
+    if (interactivityReceiverRegistered || destroyed) {
+      return
+    }
+    val filter = IntentFilter().apply {
+      addAction(Intent.ACTION_USER_PRESENT)
+      addAction(Intent.ACTION_SCREEN_ON)
+    }
+    runCatching {
+      ContextCompat.registerReceiver(
+        activity.applicationContext,
+        interactivityReceiver,
+        filter,
+        ContextCompat.RECEIVER_NOT_EXPORTED
+      )
+      interactivityReceiverRegistered = true
+    }.onFailure {
+      Log.w(TAG, "Could not observe screen unlock events.", it)
+    }
+  }
+
+  private fun unregisterInteractivityReceiver() {
+    if (!interactivityReceiverRegistered) {
+      return
+    }
+    interactivityReceiverRegistered = false
+    runCatching {
+      activity.applicationContext.unregisterReceiver(interactivityReceiver)
+    }
   }
 
   /**
@@ -337,6 +418,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
    * so a Promise is never abandoned.
    */
   fun destroy() {
+    unregisterInteractivityReceiver()
     postMessageChannel.destroy()
     val wasPending = !launchSettled
 
@@ -368,6 +450,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     postMessageAutoReconnect: Boolean,
     callback: Callback
   ) {
+    unregisterInteractivityReceiver()
     destroyed = false
     launchSettled = false
     this.providerPackage = providerPackage
@@ -450,6 +533,9 @@ internal class StrictTwaLauncher(private val activity: Activity) {
     if (launchSettled) return
     launchSettled = true
     postMessageChannel.onLaunchSettled()
+    if (postMessageChannel.isEnabled()) {
+      registerInteractivityReceiver()
+    }
     callback?.onLaunched()
   }
 
@@ -470,6 +556,7 @@ internal class StrictTwaLauncher(private val activity: Activity) {
       return
     }
     launchSettled = true
+    unregisterInteractivityReceiver()
     browserConnection.unbind()
     browserConnection.clearSession()
 

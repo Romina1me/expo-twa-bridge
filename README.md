@@ -277,7 +277,10 @@ window.addEventListener('message', (event) => {
 ```
 
 Same-document navigations — `history.pushState`, in-page routes, hash changes —
-keep the existing channel and do not trigger a reconnect.
+keep the existing channel and do not trigger a reconnect. If the browser starts
+a navigation but never reports completion (for example a back-forward cache
+restore), a 2-second fallback treats the current document as settled so the
+channel can still open; a late completion reopens it for the committed document.
 
 Without `autoReconnect` (the default) the channel is created once per launch and
 stays closed after a navigation; relaunch to get a new one. Failed origin
@@ -285,23 +288,41 @@ validation can be retried by a later navigation, foreground resume or service
 reconnect.
 
 If the Custom Tabs service disconnects and Android later reconnects it, the
-module creates a new session and reopens the channel for the page that is still
-showing, then emits `onChannelReady` again. This is independent of
-`autoReconnect` and does not relaunch the TWA. If the browser process took the
-page down with it, relaunch instead.
+module reuses the active session when there is one (or creates a new session if
+not) and reopens the channel for the page that is still showing, then emits
+`onChannelReady` again. This is independent of `autoReconnect` and does not
+relaunch the TWA. If the browser process took the page down with it, relaunch
+instead.
 
 ### Recovery and timeouts
 
 The channel stays event-driven, with bounded safety nets for a browser that
 stops responding:
 
-- Origin validation and channel initialization each have an 8-second deadline,
-  and a recovery attempt has a 12-second watchdog.
-- A timed-out channel, a rejected send, a changed session or a message from a
-  stale port invalidates the old channel and triggers automatic recovery. At
-  most three automatic recovery attempts are made; if they are exhausted the
-  channel reports `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops retrying
-  automatically until a foreground resume or a new launch.
+- Origin validation retries up to three times on negative results or
+  synchronously rejected requests, matching `handle_all_urls`. Origin validation
+  has an 8-second deadline and a recovery attempt has a
+  12-second watchdog. An accepted `requestPostMessageChannel` request announces
+  `onChannelReady` after a 250 ms fallback if Chrome has not delivered its
+  `onMessageChannelReady` callback; a page message received before that callback
+  also completes readiness. The bounded recovery budget is only reset by a real
+  browser callback or a message delivered with `RESULT_SUCCESS`.
+- A rejected send, a changed session or a message from a stale port invalidates
+  the old channel and triggers automatic recovery. The browser can briefly
+  reject a send with `RESULT_FAILURE_MESSAGING_ERROR` (`-3`) while a new
+  document's MessagePort is still attaching; the native call retries that
+  result with delays of 40, 80, 160, 320 and 640 ms before invalidating the
+  channel. At most three automatic recovery attempts are made; if they are
+  exhausted the channel reports `ERR_TWA_POSTMESSAGE_UNAVAILABLE` and stops
+  retrying automatically until a later navigation, foreground resume or a new
+  launch.
+- A navigation that reports `NAVIGATION_STARTED` without `NAVIGATION_FINISHED`
+  (for example a back-forward cache restore) falls back to reconnecting after
+  2 seconds. If the real completion arrives later, the channel is reopened for
+  the committed document. Recovery reuses the live browser session because a
+  replacement session is not attached to the existing TWA tab. A navigation
+  that finishes while a service/session recovery is already in progress does
+  not consume the recovery budget.
 - If the Custom Tabs service disconnects after launch, reconnect attempts use
   bounded exponential backoff (500 ms, 1 s, 2 s, 4 s, 8 s) with an 8-second
   connect timeout per attempt. After five failed attempts the module emits one
@@ -310,6 +331,20 @@ stops responding:
   health and restores a missing session or pending channel without duplicating
   an in-flight request; if a session disappears mid-recovery, recovery restarts
   against the new session instead of waiting for the watchdog.
+- Recovery is deferred while the screen is off or the device is locked so a
+  sleeping session does not spend the automatic retry budget. The deferred
+  recovery resumes when the device unlocks, even if the app Activity is behind
+  the TWA and never receives a foreground callback. Navigating back to the
+  configured app origin after a foreign-origin page resets the failed
+  validation/recovery budget and reconnects.
+- Each new session is requested without a fixed id first. If the browser
+  refuses that, a unique positive random incrementing id is used instead of a
+  fixed value, because Chrome keeps an old `PostMessageServiceConnection` whose
+  callback binder died with a previous app process when the same id is reused.
+- Before dispatching the TWA intent, `launch()` waits for a live, non-finishing
+  Activity for up to 2 seconds (polling on the main looper). This avoids
+  `ERR_TWA_NO_ACTIVITY` when launching during Activity recreation and adds no
+  delay to cold starts, where the Activity is already live.
 
 The navigation diagnostics still do not emit a synthetic timeout event and
 never change the `launch()` result based on navigation timing.
@@ -499,8 +534,10 @@ Install the app, then for each row launch from a cold start (force-stop the app
 | PostMessage enabled, `autoReconnect` off | `onChannelReady`, then `onChannelClosed` after a cross-document navigation |
 | PostMessage enabled, `autoReconnect` on | `onChannelClosed` then a second `onChannelReady` after navigation |
 | Force-stop Chrome while the TWA is foregrounded | `onServiceDisconnected` fires; the page state is whatever Chrome left. If the service returns, bounded reconnect attempts restore the PostMessage channel |
-| PostMessage enabled, browser never calls `onMessageChannelReady` | After the 8-second channel deadline the module retries recovery up to three times, then emits `onChannelError` with `ERR_TWA_POSTMESSAGE_UNAVAILABLE` |
+| PostMessage enabled, browser never calls `onMessageChannelReady` | The accepted request is announced as ready after the 250 ms fallback; if sends keep failing with `RESULT_FAILURE_MESSAGING_ERROR`, recovery runs up to three times, then emits `onChannelError` with `ERR_TWA_POSTMESSAGE_UNAVAILABLE` |
 | Custom Tabs service disconnects and cannot be rebound | Retries follow the 500 ms to 8 s backoff, then one `ERR_TWA_POSTMESSAGE_UNAVAILABLE` error is reported after five attempts |
+| Lock the device while a PostMessage recovery is pending, then unlock | Recovery stays deferred while locked and resumes after unlock without spending the retry budget |
+| Launch while the app Activity is being recreated | `launch()` waits for the live Activity instead of failing with `ERR_TWA_NO_ACTIVITY` |
 
 Watch the module's own log for what the app side observed:
 
@@ -553,10 +590,10 @@ Common causes:
   navigation, so relaunch to get a new port. `postMessage: { autoReconnect: true }`
   re-establishes the channel after those navigations. Independently of that
   option, when Android reconnects the Custom Tabs service after a disconnect,
-  the module rebuilds the session and reopens the channel for the existing
-  page. Channel recovery and service reconnects are bounded (three channel
-  recovery attempts and five service reconnect attempts); a browser process
-  that took the page down with it still needs a relaunch.
+  the module reuses the live session (or creates one if none exists) and reopens
+  the channel for the existing page. Channel recovery and service reconnects are
+  bounded (three channel recovery attempts and five service reconnect attempts);
+  a browser process that took the page down with it still needs a relaunch.
 - Messages sent before `onChannelReady` are rejected, not queued.
 - The WebView fallback has no PostMessage channel and is never reported as
   verified. It is only used for browser, session, and launch problems.

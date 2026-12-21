@@ -7,9 +7,10 @@ import androidx.browser.customtabs.CustomTabsService
  * Owns the `use_as_origin` validation phase of the PostMessage channel.
  *
  * Callers invoke these methods while holding the channel lock (the channel's
- * synchronized entry points and its deadline handler). The validation request
- * keeps the same single-flight guard and retry-on-navigation behavior as the
- * rest of the channel lifecycle.
+ * synchronized entry points and its deadline handler). Transient negative
+ * results and synchronously rejected requests are retried up to
+ * [VALIDATION_MAX_ATTEMPTS] times on the same session before reporting an
+ * error, matching the bounded retry used for `handle_all_urls`.
  */
 internal class TwaPostMessageValidation(
   private val state: TwaPostMessageState,
@@ -19,10 +20,11 @@ internal class TwaPostMessageValidation(
   private val onValidated: () -> Unit,
   private val onTimeoutRecovery: (String) -> Unit
 ) {
+  private var activeSession: TwaPostMessageSession? = null
+
   fun clear() {
-    state.validationRequested = false
-    state.validationComplete = false
-    state.validated = false
+    activeSession = null
+    state.resetValidation()
   }
 
   fun submit(currentSession: TwaPostMessageSession) {
@@ -32,7 +34,22 @@ internal class TwaPostMessageValidation(
     ) {
       return
     }
+    if (state.sourceOrigin == null) return
+    activeSession = currentSession
+    state.validationAttempts = 0
+    submitAttempt(currentSession)
+  }
+
+  private fun submitAttempt(currentSession: TwaPostMessageSession) {
     val sourceOrigin = state.sourceOrigin ?: return
+    if (!state.enabled(destroyedProvider()) ||
+      state.validationRequested ||
+      state.validationComplete
+    ) {
+      return
+    }
+
+    state.validationAttempts += 1
     state.validationRequested = true
     deadlines.armValidation()
     if (state.sessionRecoveryInProgress) {
@@ -40,31 +57,51 @@ internal class TwaPostMessageValidation(
       deadlines.cancelRecovery()
     }
 
+    var failureCause: Throwable? = null
+    var failureMessage =
+      "The browser rejected PostMessage origin validation for $sourceOrigin."
     val submitted = try {
       currentSession.validateRelationship(
         CustomTabsService.RELATION_USE_AS_ORIGIN,
         sourceOrigin
       )
     } catch (error: Exception) {
-      deadlines.cancelValidation()
-      state.validationRequested = false
-      emitError(
-        "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        error.message ?: "The browser rejected PostMessage origin validation for $sourceOrigin.",
-        error
-      )
-      return
+      failureCause = error
+      failureMessage = error.message ?: failureMessage
+      false
     }
 
-    if (!submitted && state.validationRequested && !state.channelErrorEmitted) {
+    if (!submitted && state.validationRequested && !destroyedProvider()) {
       deadlines.cancelValidation()
       state.validationRequested = false
+      if (retryIfAllowed(currentSession, sourceOrigin)) {
+        return
+      }
+      state.validationComplete = true
+      state.validated = false
       emitError(
         "ERR_TWA_POSTMESSAGE_UNAVAILABLE",
-        "The browser rejected PostMessage origin validation for $sourceOrigin.",
-        null
+        failureMessage,
+        failureCause
       )
     }
+  }
+
+  private fun retryIfAllowed(
+    currentSession: TwaPostMessageSession,
+    sourceOrigin: String
+  ): Boolean {
+    val attempts = state.validationAttempts
+    if (attempts >= VALIDATION_MAX_ATTEMPTS) {
+      return false
+    }
+    Log.i(
+      TAG,
+      "Retrying PostMessage use_as_origin validation for $sourceOrigin " +
+        "(${attempts + 1}/$VALIDATION_MAX_ATTEMPTS)."
+    )
+    submitAttempt(currentSession)
+    return true
   }
 
   fun onResult(origin: String, validated: Boolean) {
@@ -79,11 +116,15 @@ internal class TwaPostMessageValidation(
 
     deadlines.cancelValidation()
     state.validationRequested = false
-    state.validationComplete = true
-    state.validated = validated
     Log.i(TAG, "PostMessage use_as_origin result for $origin: validated=$validated")
 
     if (!validated) {
+      val currentSession = activeSession
+      if (currentSession != null && retryIfAllowed(currentSession, sourceOrigin)) {
+        return
+      }
+      state.validationComplete = true
+      state.validated = false
       state.pendingServiceRecovery = false
       state.sessionRecoveryInProgress = false
       emitError(
@@ -95,6 +136,8 @@ internal class TwaPostMessageValidation(
       return
     }
 
+    state.validationComplete = true
+    state.validated = true
     onValidated()
   }
 
@@ -108,5 +151,6 @@ internal class TwaPostMessageValidation(
 
   private companion object {
     const val TAG = "ExpoTwaBridge"
+    const val VALIDATION_MAX_ATTEMPTS = 3
   }
 }

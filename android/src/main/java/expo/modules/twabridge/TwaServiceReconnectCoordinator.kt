@@ -103,13 +103,24 @@ internal class TwaServiceReconnectCoordinator(
    * `NAVIGATION_FINISHED`.
    */
   private fun recoverPostMessageSession(client: CustomTabsClient) {
+    val existingSession = browserConnection.session
     Log.i(TAG, "Restoring the PostMessage channel on the connected service.")
     val recovering = postMessageChannel.beginRecovery() ||
-      (browserConnection.session == null && postMessageChannel.restartRecovery())
+      (existingSession == null && postMessageChannel.restartRecovery())
     if (!recovering) {
       Log.w(TAG, "The PostMessage channel cannot be recovered for this launch.")
       return
     }
+
+    // The browser only delivers onMessageChannelReady to the session that
+    // launched the TWA tab. A replacement session created here is not attached
+    // to that tab, so recovery must reuse the live session and re-validate it.
+    if (existingSession != null) {
+      Log.i(TAG, "Reusing the active browser session to restore the channel.")
+      postMessageChannel.submitValidation(existingSession)
+      return
+    }
+
     browserConnection.clearSession()
 
     val warmed = runCatching { client.warmup(0) }.getOrDefault(false)

@@ -97,6 +97,8 @@ internal class FakePostMessageSession(
   override val identity: Any = Any()
 
   var validationAccepted = true
+  var validationRejectionsRemaining = 0
+  var throwOnValidation = false
   var channelAccepted = true
   var sendResult = CustomTabsService.RESULT_SUCCESS
   var throwOnSend = false
@@ -108,6 +110,13 @@ internal class FakePostMessageSession(
 
   override fun validateRelationship(relation: Int, origin: String): Boolean {
     validatedOrigins.add(origin)
+    if (throwOnValidation) {
+      throw IllegalStateException("validation request failed")
+    }
+    if (validationRejectionsRemaining > 0) {
+      validationRejectionsRemaining -= 1
+      return false
+    }
     return validationAccepted
   }
 
@@ -137,6 +146,7 @@ internal class PostMessageFixture {
   var session: FakePostMessageSession? = null
   var launchSettled = false
   var destroyed = false
+  var deviceInteractive = true
 
   val channel = TwaPostMessageChannel(
     scheduler = scheduler,
@@ -145,6 +155,7 @@ internal class PostMessageFixture {
     launchSettledProvider = { launchSettled },
     destroyedProvider = { destroyed },
     clock = { scheduler.now },
+    isDeviceInteractive = { deviceInteractive },
     onRecoveryRequired = { recoveryReasons.add(it) }
   )
 

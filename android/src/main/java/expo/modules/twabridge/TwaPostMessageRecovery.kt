@@ -13,6 +13,7 @@ internal class TwaPostMessageRecovery(
   private val callbackProvider: () -> StrictTwaLauncher.Callback?,
   private val launchSettledProvider: () -> Boolean,
   private val destroyedProvider: () -> Boolean,
+  private val isDeviceInteractive: () -> Boolean = { true },
   private val onRecoveryRequired: (String) -> Unit,
   private val emitClosed: () -> Unit,
   private val emitError: (String, String, Throwable?) -> Unit
@@ -21,14 +22,31 @@ internal class TwaPostMessageRecovery(
     get() = state.sessionRecoveryInProgress
 
   fun onChannelReady() {
+    onRequestAccepted()
+    state.automaticRecoveryAttempts = 0
+  }
+
+  /**
+   * A channel request was accepted and announced without waiting for Chrome's
+   * onMessageChannelReady callback. Do not reset the recovery budget here:
+   * only a browser callback or a delivered message proves the port exists.
+   */
+  fun onRequestAccepted() {
     state.pendingServiceRecovery = false
     state.sessionRecoveryInProgress = false
     state.deferredRecoveryReason = null
+  }
+
+  /** A real browser callback or delivered message proved the channel works. */
+  fun onChannelConfirmed() {
     state.automaticRecoveryAttempts = 0
   }
 
   fun consumeDeferredRecovery(): Boolean {
     val deferredReason = state.deferredRecoveryReason ?: return false
+    if (!launchSettledProvider() || !isDeviceInteractive()) {
+      return false
+    }
     state.deferredRecoveryReason = null
     if (reserveAutomaticRecovery(deferredReason)) {
       onRecoveryRequired(deferredReason)
@@ -68,6 +86,11 @@ internal class TwaPostMessageRecovery(
       return false
     }
     invalidateForRecovery(reason)
+    if (!isDeviceInteractive()) {
+      state.deferredRecoveryReason = reason
+      Log.i(TAG, "Deferring PostMessage origin validation recovery until the device is unlocked.")
+      return false
+    }
     if (!reserveAutomaticRecovery(reason)) {
       return false
     }
@@ -100,9 +123,7 @@ internal class TwaPostMessageRecovery(
     state.channelSessionIdentity = null
     state.channelClosedEmitted = false
     state.channelErrorEmitted = false
-    state.validationRequested = false
-    state.validationComplete = false
-    state.validated = false
+    state.resetValidation()
     state.deferredRecoveryReason = null
     deadlines.armRecovery()
     return true
@@ -126,8 +147,13 @@ internal class TwaPostMessageRecovery(
       return
     }
     invalidateForRecovery(reason)
-    if (!launchSettledProvider()) {
+    if (!launchSettledProvider() || !isDeviceInteractive()) {
       state.deferredRecoveryReason = reason
+      if (isDeviceInteractive()) {
+        Log.i(TAG, "Deferring PostMessage recovery until the launch settles.")
+      } else {
+        Log.i(TAG, "Deferring PostMessage recovery until the device is unlocked.")
+      }
       return
     }
     if (reserveAutomaticRecovery(reason)) {
@@ -140,8 +166,13 @@ internal class TwaPostMessageRecovery(
       return
     }
     invalidateForRecovery(reason)
-    if (!launchSettledProvider()) {
+    if (!launchSettledProvider() || !isDeviceInteractive()) {
       state.deferredRecoveryReason = reason
+      if (isDeviceInteractive()) {
+        Log.i(TAG, "Deferring PostMessage recovery until the launch settles.")
+      } else {
+        Log.i(TAG, "Deferring PostMessage recovery until the device is unlocked.")
+      }
       return
     }
     if (reserveAutomaticRecovery(reason)) {
@@ -185,9 +216,7 @@ internal class TwaPostMessageRecovery(
     state.channelReady = false
     state.channelRequested = false
     state.channelSessionIdentity = null
-    state.validationRequested = false
-    state.validationComplete = false
-    state.validated = false
+    state.resetValidation()
     state.channelClosedEmitted = false
     state.channelErrorEmitted = false
     state.navigationStartedWhileActive = false

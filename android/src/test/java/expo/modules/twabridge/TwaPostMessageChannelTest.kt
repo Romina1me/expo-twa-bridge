@@ -81,30 +81,119 @@ class TwaPostMessageChannelTest {
   }
 
   @Test
-  fun `channel initialization timeout recovers from missing onMessageChannelReady`() {
+  fun `navigation finished during service reconnect does not spend recovery budget`() {
+    val f = PostMessageFixture()
+    f.openInitialChannel(autoReconnect = true)
+    f.channel.onServiceDisconnected()
+    // Production clears the browser session while the binding reconnects.
+    f.session = null
+
+    f.channel.onNavigationFinished()
+
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertFalse(f.channel.isReady())
+    assertFalse(f.channel.isRecoveryInProgress())
+    assertEquals(0, f.scheduler.pendingCount)
+
+    // The reconnect coordinator rebuilds the session and channel without the
+    // navigation having consumed one of the bounded automatic attempts.
+    val replacement = FakePostMessageSession("replacement")
+    f.session = replacement
+    assertTrue(f.channel.beginRecovery())
+    f.channel.submitValidation(replacement)
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    assertEquals(1, replacement.requestCount)
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `accepted channel request falls back to ready without waiting for onMessageChannelReady`() {
     val f = PostMessageFixture()
     val first = f.prepareLaunch()
     f.settleLaunch()
     f.channel.onNavigationFinished()
     assertEquals(1, first.requestCount)
+    assertEquals(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS,
+      f.scheduler.nextDelayMs
+    )
+
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS - 1
+    )
+    assertFalse(f.channel.isReady())
+    assertTrue(f.callback.events.isEmpty())
+
+    f.scheduler.advanceBy(1)
+    assertTrue(f.channel.isReady())
+    assertEquals(PostMessageChannelStatus.CHANNEL_READY, f.channel.status())
+    assertEquals(listOf("channelReady"), f.callback.events)
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertEquals(0, f.scheduler.pendingCount)
+
+    // A late browser callback confirms the announcement without repeating it.
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertEquals(listOf("channelReady"), f.callback.events)
+  }
+
+  @Test
+  fun `page message before the browser ready callback completes readiness`() {
+    val f = PostMessageFixture()
+    f.prepareLaunch()
+    f.settleLaunch()
+    f.channel.onNavigationFinished()
     assertEquals(1, f.scheduler.pendingCount)
 
-    f.scheduler.advanceBy(PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS - 1)
-    assertTrue(f.recoveryReasons.isEmpty())
-    f.scheduler.advanceBy(1)
+    f.channel.onPostMessage("hello-from-page")
 
-    assertEquals(1, f.recoveryReasons.size)
-    assertTrue(f.recoveryReasons.single().contains("onMessageChannelReady"))
-    assertFalse(f.channel.isReady())
-    assertTrue(f.callback.events.contains("channelClosed"))
-    assertEquals(0, f.scheduler.pendingCount)
-    assertEquals(PostMessageChannelStatus.SESSION_INVALIDATED, f.channel.status())
-
-    val replacement = f.beginRecoveryWith()
     assertTrue(f.channel.isReady())
-    assertEquals(1, replacement.requestCount)
-    assertEquals("channelReady", f.callback.events.last())
+    assertEquals(
+      listOf("channelReady", "message:hello-from-page"),
+      f.callback.events
+    )
+    assertTrue(f.recoveryReasons.isEmpty())
     assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `fallback readiness does not reset the recovery budget until a send confirms the channel`() {
+    val f = PostMessageFixture()
+    val initial = f.prepareLaunch()
+    f.settleLaunch()
+    f.channel.onNavigationFinished()
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(f.channel.isReady())
+
+    // One failed cycle spends the first recovery attempt. The fallback-ready
+    // channel was never confirmed, so it must not reset the budget.
+    initial.sendResult = -3
+    assertEquals(-3, f.channel.postMessage("early"))
+    f.channel.onPostMessageFailure("delivery failed")
+    assertEquals(1, f.recoveryReasons.size)
+    assertFalse(f.channel.isReady())
+
+    val replacement = FakePostMessageSession("replacement")
+    f.session = replacement
+    assertTrue(f.channel.beginRecovery())
+    f.channel.submitValidation(replacement)
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(f.channel.isReady())
+
+    // A successful delivery proves the port is attached and resets the budget.
+    assertEquals(0, f.channel.postMessage("confirmed"))
+    replacement.sendResult = -3
+    assertEquals(-3, f.channel.postMessage("early-again"))
+    f.channel.onPostMessageFailure("delivery failed")
+    assertEquals(2, f.recoveryReasons.size)
   }
 
   @Test
@@ -181,6 +270,21 @@ class TwaPostMessageChannelTest {
   }
 
   @Test
+  fun `messaging error from an early send keeps the channel ready`() {
+    val f = PostMessageFixture()
+    val session = f.openInitialChannel(autoReconnect = true)
+
+    session.sendResult = -3
+    assertEquals(-3, f.channel.postMessage("ready-too-early"))
+    assertTrue(f.channel.isReady())
+    assertTrue(f.recoveryReasons.isEmpty())
+
+    session.sendResult = 0
+    assertEquals(0, f.channel.postMessage("ready"))
+    assertTrue(f.recoveryReasons.isEmpty())
+  }
+
+  @Test
   fun `navigation during channel initialization replaces the pending request`() {
     val f = PostMessageFixture()
     val session = f.prepareLaunch()
@@ -201,6 +305,57 @@ class TwaPostMessageChannelTest {
     f.channel.onMessageChannelReady()
     assertTrue(f.channel.isReady())
     assertEquals(1, f.callback.events.count { it == "channelReady" })
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `navigation that never reports completion falls back to opening the channel after the settle timeout`() {
+    val f = PostMessageFixture()
+    val session = f.prepareLaunch()
+    f.settleLaunch()
+    f.channel.onNavigationStarted()
+    assertEquals(1, f.scheduler.pendingCount)
+    assertEquals(0, session.requestCount)
+
+    f.scheduler.advanceBy(PostMessageInitializationTimeouts.NAVIGATION_SETTLE_TIMEOUT_MS - 1)
+    assertEquals(0, session.requestCount)
+    f.scheduler.advanceBy(1)
+
+    assertEquals(1, session.requestCount)
+    assertEquals(1, f.scheduler.pendingCount)
+    assertFalse(f.channel.isReady())
+
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertEquals(0, f.scheduler.pendingCount)
+    assertTrue(f.recoveryReasons.isEmpty())
+  }
+
+  @Test
+  fun `late navigation completion after fallback reopens the channel for the committed document`() {
+    val f = PostMessageFixture()
+    val session = f.openInitialChannel(autoReconnect = true)
+    assertEquals(1, session.requestCount)
+
+    f.channel.onNavigationStarted()
+    assertEquals(1, f.callback.events.count { it == "channelClosed" })
+    f.scheduler.advanceBy(PostMessageInitializationTimeouts.NAVIGATION_SETTLE_TIMEOUT_MS)
+    assertEquals(2, session.requestCount)
+    assertEquals(1, f.scheduler.pendingCount)
+
+    // The fallback opened a channel before the real completion arrived.
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertEquals(2, f.callback.events.count { it == "channelReady" })
+
+    f.channel.onNavigationFinished()
+    assertFalse(f.channel.isReady())
+    assertEquals(3, session.requestCount)
+    assertEquals(1, f.scheduler.pendingCount)
+
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertEquals(3, f.callback.events.count { it == "channelReady" })
     assertEquals(0, f.scheduler.pendingCount)
   }
 
@@ -276,7 +431,11 @@ class TwaPostMessageChannelTest {
     val first = f.prepareLaunch()
     f.settleLaunch()
     f.channel.onNavigationFinished()
-    f.scheduler.advanceBy(PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS)
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(f.channel.isReady())
+    f.channel.onPostMessageFailure("delivery failed")
     assertEquals(1, f.recoveryReasons.size)
 
     val replacement = FakePostMessageSession("replacement")
@@ -296,7 +455,8 @@ class TwaPostMessageChannelTest {
     f.channel.onMessageChannelReady()
     f.channel.onMessageChannelReady()
     assertTrue(f.channel.isReady())
-    assertEquals(1, f.callback.events.count { it == "channelReady" })
+    // One ready from the fallback of the initial request and one from recovery.
+    assertEquals(2, f.callback.events.count { it == "channelReady" })
     assertEquals(0, f.scheduler.pendingCount)
     assertEquals(1, first.requestCount)
   }
@@ -304,24 +464,37 @@ class TwaPostMessageChannelTest {
   @Test
   fun `repeated channel failures stop at the automatic retry budget`() {
     val f = PostMessageFixture()
-    f.prepareLaunch()
+    val initial = f.prepareLaunch()
     f.settleLaunch()
     f.channel.onNavigationFinished()
+    var active = initial
 
     repeat(PostMessageInitializationTimeouts.MAX_AUTOMATIC_RECOVERY_ATTEMPTS) { attempt ->
-      f.scheduler.advanceBy(PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS)
+      f.scheduler.advanceBy(
+        PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+      )
+      assertTrue(f.channel.isReady())
+      active.sendResult = -3
+      assertEquals(-3, f.channel.postMessage("early-$attempt"))
+      f.channel.onPostMessageFailure("delivery failed")
       assertEquals(attempt + 1, f.recoveryReasons.size)
 
       val replacement = FakePostMessageSession("recovery-$attempt")
       f.session = replacement
+      active = replacement
       assertTrue(f.channel.beginRecovery())
       f.channel.submitValidation(replacement)
       f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
       assertEquals(1, replacement.requestCount)
-      // Never deliver onMessageChannelReady; the next deadline fails again.
     }
 
-    f.scheduler.advanceBy(PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS)
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(f.channel.isReady())
+    active.sendResult = -3
+    assertEquals(-3, f.channel.postMessage("early-final"))
+    f.channel.onPostMessageFailure("delivery failed")
     assertEquals(
       PostMessageInitializationTimeouts.MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
       f.recoveryReasons.size
@@ -335,12 +508,74 @@ class TwaPostMessageChannelTest {
   }
 
   @Test
+  fun `navigating back after the recovery budget is exhausted starts a fresh cycle`() {
+    val f = PostMessageFixture()
+    val session = f.prepareLaunch()
+    f.settleLaunch()
+    f.channel.onNavigationFinished()
+    session.sendResult = -3
+
+    repeat(PostMessageInitializationTimeouts.MAX_AUTOMATIC_RECOVERY_ATTEMPTS) { attempt ->
+      f.scheduler.advanceBy(
+        PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+      )
+      assertEquals(-3, f.channel.postMessage("early-$attempt"))
+      f.channel.onPostMessageFailure("delivery failed")
+      assertEquals(attempt + 1, f.recoveryReasons.size)
+      assertTrue(f.channel.beginRecovery())
+      f.channel.submitValidation(session)
+      f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    }
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertEquals(-3, f.channel.postMessage("early-final"))
+    f.channel.onPostMessageFailure("delivery failed")
+    assertEquals(
+      PostMessageInitializationTimeouts.MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+      f.recoveryReasons.size
+    )
+    assertEquals(PostMessageChannelStatus.CHANNEL_FAILED, f.channel.status())
+    val errorsBefore = f.callback.errors.size
+    assertEquals(1, errorsBefore)
+
+    // Returning from a foreign origin (for example a payment gateway) is a
+    // new navigation and must not stay permanently failed.
+    val validatedBefore = session.validatedOrigins.size
+    val requestsBefore = session.requestCount
+    val recoveriesBefore = f.recoveryReasons.size
+    f.channel.onNavigationStarted()
+    f.channel.onNavigationFinished()
+    assertEquals(validatedBefore + 1, session.validatedOrigins.size)
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    assertEquals(requestsBefore + 1, session.requestCount)
+    assertEquals(errorsBefore, f.callback.errors.size)
+    assertFalse(f.channel.isReady())
+
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(f.channel.isReady())
+    assertEquals(recoveriesBefore, f.recoveryReasons.size)
+    assertEquals(errorsBefore, f.callback.errors.size)
+
+    // The fresh cycle has its full bounded recovery budget again.
+    session.sendResult = -3
+    assertEquals(-3, f.channel.postMessage("fresh-failure"))
+    f.channel.onPostMessageFailure("delivery failed")
+    assertEquals(recoveriesBefore + 1, f.recoveryReasons.size)
+  }
+
+  @Test
   fun `destruction during recovery cancels pending callbacks and scheduled work`() {
     val f = PostMessageFixture()
     f.prepareLaunch()
     f.settleLaunch()
     f.channel.onNavigationFinished()
-    f.scheduler.advanceBy(PostMessageInitializationTimeouts.CHANNEL_INIT_TIMEOUT_MS)
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    f.channel.onPostMessageFailure("delivery failed")
     f.session = FakePostMessageSession("replacement")
     assertTrue(f.channel.beginRecovery())
     f.channel.submitValidation(f.session!!)
@@ -433,7 +668,9 @@ class TwaPostMessageChannelTest {
     val failedValidation = PostMessageFixture()
     failedValidation.prepareLaunch()
     failedValidation.settleLaunch(validate = false)
-    failedValidation.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, false)
+    repeat(3) {
+      failedValidation.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, false)
+    }
     assertEquals(
       PostMessageHealthIssue.VALIDATION_FAILED,
       failedValidation.channel.healthIssue(serviceConnected = true, sessionAvailable = true)
@@ -519,7 +756,7 @@ class TwaPostMessageChannelTest {
     val session = FakePostMessageSession()
     session.validationAccepted = false
     f.prepareLaunch(session)
-    assertEquals(1, session.validatedOrigins.size)
+    assertEquals(3, session.validatedOrigins.size)
     assertEquals("ERR_TWA_POSTMESSAGE_UNAVAILABLE", f.callback.errors.single().first)
     assertEquals(0, f.scheduler.pendingCount)
 
@@ -527,7 +764,7 @@ class TwaPostMessageChannelTest {
     session.channelAccepted = false
     f.launchSettled = true
     f.channel.onNavigationFinished()
-    assertEquals(2, session.validatedOrigins.size)
+    assertEquals(4, session.validatedOrigins.size)
     f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
     assertEquals(1, session.requestCount)
     assertFalse(f.channel.isReady())
@@ -542,5 +779,153 @@ class TwaPostMessageChannelTest {
     f.channel.onMessageChannelReady()
     assertTrue(f.channel.isReady())
     assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `negative origin validation retries and succeeds within three attempts`() {
+    val f = PostMessageFixture()
+    val session = f.prepareLaunch()
+    assertEquals(1, session.validatedOrigins.size)
+
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, false)
+    assertEquals(2, session.validatedOrigins.size)
+    assertEquals(PostMessageChannelStatus.VALIDATION_PENDING, f.channel.status())
+    assertEquals(1, f.scheduler.pendingCount)
+    assertTrue(f.callback.errors.isEmpty())
+
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, false)
+    assertEquals(3, session.validatedOrigins.size)
+    assertEquals(PostMessageChannelStatus.VALIDATION_PENDING, f.channel.status())
+    assertEquals(1, f.scheduler.pendingCount)
+    assertTrue(f.callback.errors.isEmpty())
+
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    f.settleLaunch(validate = false)
+    f.channel.onNavigationFinished()
+    assertEquals(1, session.requestCount)
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertTrue(f.callback.errors.isEmpty())
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `negative origin validation reports failure only after three attempts`() {
+    val f = PostMessageFixture()
+    val session = f.prepareLaunch()
+
+    repeat(2) { attempt ->
+      f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, false)
+      assertEquals(attempt + 2, session.validatedOrigins.size)
+      assertTrue(f.callback.errors.isEmpty())
+    }
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, false)
+
+    assertEquals(3, session.validatedOrigins.size)
+    assertEquals(1, f.callback.errors.size)
+    assertEquals(
+      "ERR_TWA_POSTMESSAGE_VERIFICATION_FAILED",
+      f.callback.errors.single().first
+    )
+    assertEquals(PostMessageChannelStatus.VALIDATION_FAILED, f.channel.status())
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `synchronously rejected validation retries and then succeeds`() {
+    val f = PostMessageFixture()
+    val session = FakePostMessageSession()
+    session.validationRejectionsRemaining = 2
+    f.prepareLaunch(session)
+
+    assertEquals(3, session.validatedOrigins.size)
+    assertEquals(PostMessageChannelStatus.VALIDATION_PENDING, f.channel.status())
+    assertEquals(1, f.scheduler.pendingCount)
+    assertTrue(f.callback.errors.isEmpty())
+
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    f.settleLaunch(validate = false)
+    f.channel.onNavigationFinished()
+    assertEquals(1, session.requestCount)
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+  }
+
+  @Test
+  fun `throwing validation retries three times and reports unavailable`() {
+    val f = PostMessageFixture()
+    val session = FakePostMessageSession()
+    session.throwOnValidation = true
+    f.prepareLaunch(session)
+
+    assertEquals(3, session.validatedOrigins.size)
+    assertEquals(1, f.callback.errors.size)
+    assertEquals("ERR_TWA_POSTMESSAGE_UNAVAILABLE", f.callback.errors.single().first)
+    assertEquals(PostMessageChannelStatus.VALIDATION_FAILED, f.channel.status())
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `delivery failure while device is locked defers recovery until unlock`() {
+    val f = PostMessageFixture()
+    val first = f.prepareLaunch()
+    f.settleLaunch()
+    f.channel.onNavigationFinished()
+    assertEquals(1, first.requestCount)
+    f.scheduler.advanceBy(
+      PostMessageInitializationTimeouts.CHANNEL_READY_FALLBACK_MS
+    )
+    assertTrue(f.channel.isReady())
+
+    f.deviceInteractive = false
+    f.channel.onPostMessageFailure("delivery failed")
+
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertFalse(f.channel.isRecoveryInProgress())
+    assertFalse(f.channel.isReady())
+    assertEquals(0, f.scheduler.pendingCount)
+    assertEquals(PostMessageChannelStatus.SESSION_INVALIDATED, f.channel.status())
+    assertTrue(f.callback.events.contains("channelClosed"))
+
+    // Still locked: nothing starts yet.
+    assertFalse(f.channel.onDeviceInteractive())
+    assertTrue(f.recoveryReasons.isEmpty())
+
+    f.deviceInteractive = true
+    assertTrue(f.channel.onDeviceInteractive())
+    assertEquals(1, f.recoveryReasons.size)
+    assertEquals(0, f.scheduler.pendingCount)
+
+    val replacement = f.beginRecoveryWith(FakePostMessageSession("replacement"))
+    assertTrue(f.channel.isReady())
+    assertEquals(1, replacement.requestCount)
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
+  fun `locked validation timeout defers recovery and does not consume retry budget`() {
+    val f = PostMessageFixture()
+    val session = f.prepareLaunch()
+    f.deviceInteractive = false
+    f.settleLaunch(validate = false)
+
+    f.scheduler.advanceBy(PostMessageInitializationTimeouts.VALIDATION_TIMEOUT_MS)
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertFalse(f.channel.isRecoveryInProgress())
+    assertEquals(0, f.scheduler.pendingCount)
+    assertEquals(1, session.validatedOrigins.size)
+
+    f.deviceInteractive = true
+    assertTrue(f.channel.onDeviceInteractive())
+    assertEquals(1, f.recoveryReasons.size)
+
+    // The deferred recovery still has the full automatic retry budget: a
+    // failed recovery does not immediately jump to a terminal error.
+    val replacement = FakePostMessageSession("replacement")
+    f.session = replacement
+    assertTrue(f.channel.beginRecovery())
+    f.channel.submitValidation(replacement)
+    assertEquals(1, replacement.validatedOrigins.size)
+    assertEquals(0, f.callback.errors.size)
   }
 }
