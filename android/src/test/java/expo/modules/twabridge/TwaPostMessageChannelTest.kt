@@ -81,6 +81,35 @@ class TwaPostMessageChannelTest {
   }
 
   @Test
+  fun `navigation finished during service reconnect does not spend recovery budget`() {
+    val f = PostMessageFixture()
+    f.openInitialChannel(autoReconnect = true)
+    f.channel.onServiceDisconnected()
+    // Production clears the browser session while the binding reconnects.
+    f.session = null
+
+    f.channel.onNavigationFinished()
+
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertFalse(f.channel.isReady())
+    assertFalse(f.channel.isRecoveryInProgress())
+    assertEquals(0, f.scheduler.pendingCount)
+
+    // The reconnect coordinator rebuilds the session and channel without the
+    // navigation having consumed one of the bounded automatic attempts.
+    val replacement = FakePostMessageSession("replacement")
+    f.session = replacement
+    assertTrue(f.channel.beginRecovery())
+    f.channel.submitValidation(replacement)
+    f.channel.onValidationResult(PostMessageFixture.SOURCE_ORIGIN, true)
+    assertEquals(1, replacement.requestCount)
+    f.channel.onMessageChannelReady()
+    assertTrue(f.channel.isReady())
+    assertTrue(f.recoveryReasons.isEmpty())
+    assertEquals(0, f.scheduler.pendingCount)
+  }
+
+  @Test
   fun `accepted channel request falls back to ready without waiting for onMessageChannelReady`() {
     val f = PostMessageFixture()
     val first = f.prepareLaunch()

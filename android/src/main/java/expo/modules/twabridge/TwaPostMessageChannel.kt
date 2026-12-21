@@ -262,7 +262,8 @@ internal class TwaPostMessageChannel(
     if (!state.validated &&
       state.channelErrorEmitted &&
       current != null &&
-      !state.sessionRecoveryInProgress
+      !state.sessionRecoveryInProgress &&
+      !state.pendingServiceRecovery
     ) {
       // A failed or synchronously rejected validation gets a fresh attempt on
       // a later navigation instead of staying permanently failed. The new page
@@ -282,7 +283,9 @@ internal class TwaPostMessageChannel(
     if (state.validated &&
       state.channelErrorEmitted &&
       !state.channelRequested &&
-      !state.channelReady
+      !state.channelReady &&
+      !state.pendingServiceRecovery &&
+      !state.sessionRecoveryInProgress
     ) {
       // Validation succeeded earlier but the channel request failed. A later
       // navigation re-arms the request without creating a new session.
@@ -297,7 +300,9 @@ internal class TwaPostMessageChannel(
     if (state.channelClosedEmitted &&
       state.autoReconnect &&
       state.validated &&
-      !state.channelErrorEmitted
+      !state.channelErrorEmitted &&
+      !state.pendingServiceRecovery &&
+      !state.sessionRecoveryInProgress
     ) {
       reconnectChannel()
       return
@@ -625,7 +630,9 @@ internal class TwaPostMessageChannel(
     if (!state.autoReconnect ||
       !launchSettledProvider() ||
       !state.validated ||
-      state.channelErrorEmitted
+      state.channelErrorEmitted ||
+      state.pendingServiceRecovery ||
+      state.sessionRecoveryInProgress
     ) {
       maybeRequestChannel()
       return
@@ -639,6 +646,7 @@ internal class TwaPostMessageChannel(
 
   private fun maybeRequestChannel() {
     if (!launchSettledProvider() ||
+      state.pendingServiceRecovery ||
       state.channelRequested ||
       state.channelReady ||
       state.channelErrorEmitted ||
