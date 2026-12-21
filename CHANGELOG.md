@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8 (2026-12-21)
 
 - Reuse the live browser session when recovering the PostMessage channel after
   a disconnect or failure instead of creating a replacement session that is not
@@ -16,6 +16,26 @@
   fallback when Chrome does not deliver `onMessageChannelReady`, accept page
   messages before that callback as readiness, and only reset the bounded
   recovery budget on a real browser callback or a successful send.
+- Retry `use_as_origin` PostMessage validation up to three times on negative
+  results and synchronously rejected requests instead of failing on the first
+  attempt, matching `handle_all_urls`.
+- Defer PostMessage recovery while the screen is off or the device is locked so
+  sleeping sessions do not consume the automatic retry budget, and resume the
+  deferred recovery when the device unlocks even when the wrapper Activity is
+  behind the TWA and never receives a foreground callback.
+- Reset the recovery budget when a later navigation revisits the configured app
+  origin after a foreign-origin page, so returning to the app reconnects.
+- Avoid stale PostMessage sessions across app process restarts. Chrome keeps an
+  old `PostMessageServiceConnection` when a fixed session id is reused, and its
+  callback binder died with the previous process; create an id-less session
+  first and fall back to a unique positive random incrementing id instead of the
+  fixed `96375`.
+- Do not spend the bounded recovery budget when a navigation finishes while a
+  Custom Tabs service/session recovery is already in progress.
+- Wait for a live, non-finishing Activity (polling on the main looper for up to
+  2 seconds) before dispatching the TWA intent, so launching during Activity
+  recreation no longer fails with `ERR_TWA_NO_ACTIVITY` without adding delay to
+  cold starts.
 
 ## 0.1.7 (2026-12-20)
 
@@ -39,13 +59,6 @@
 - Align the Android library `version` / `versionName` with the npm package
   version and correct two reconnect test assertions that compared the original
   session's request count against zero instead of its initial open request.
-- Retry `use_as_origin` PostMessage validation up to three times on negative
-  results and synchronously rejected requests instead of failing on the first
-  attempt, matching `handle_all_urls`.
-- Defer PostMessage recovery while the screen is off or the device is locked so
-  sleeping sessions do not consume the automatic retry budget, and resume the
-  deferred recovery when the device unlocks even when the wrapper Activity is
-  behind the TWA and never receives a foreground callback.
 
 ## 0.1.5 (2026-12-19)
 
